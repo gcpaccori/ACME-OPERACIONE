@@ -50,7 +50,50 @@ def test_lineas_con_igv_incluido():
 def test_cliente_con_y_sin_dni():
     assert sb._cliente({"dni": "12345678", "full_name": "Ana  Rojas", "email": "a@x.pe"})["tipo"] == "1"
     c = sb._cliente({"full_name": "", "email": "b@x.pe"})
-    assert (c["tipo"], c["numero"], c["nombre"]) == ("-", "-", "CLIENTES VARIOS")
+    assert (c["tipo"], c["numero"], c["nombre"]) == ("0", "-", "CLIENTES VARIOS")
+
+
+def _pfx_de_prueba() -> str:
+    import base64
+    from datetime import datetime, timedelta
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives.serialization import pkcs12
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ACME PRUEBA")])
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(datetime(2026, 1, 1)).not_valid_after(datetime(2030, 1, 1))
+            .sign(key, hashes.SHA256()))
+    pfx = pkcs12.serialize_key_and_certificates(b"acme", key, cert, None, serialization.BestAvailableEncryption(b"123"))
+    return base64.b64encode(pfx).decode()
+
+
+PFX = _pfx_de_prueba()
+
+
+def test_monto_en_letras():
+    assert sb.sunat.monto_en_letras(3.30) == "TRES Y 30/100 SOLES"
+    assert sb.sunat.monto_en_letras(121.05) == "CIENTO VEINTIUNO Y 05/100 SOLES"
+    assert sb.sunat.monto_en_letras(1000) == "MIL Y 00/100 SOLES"
+
+
+def test_xml_firmado_lleva_firma_y_totales():
+    lineas = sb.lineas_acme(breakdown_encima())
+    root = sb.sunat.armar_boleta_xml(
+        sb.sunat.Emisor("20000000001", "ACME SAC", "ACME", "JR X", "090101", "HUANCAVELICA", "HUANCAVELICA", "HUANCAVELICA"),
+        "B001", 5, "2026-12-02", "10:00:00", {"tipo": "1", "numero": "12345678", "nombre": "ANA"}, lineas,
+    )
+    import base64
+    key, cert = sb.sunat.cargar_certificado(base64.b64decode(PFX), "123")
+    xml, digest = sb.sunat.firmar_xml(root, key, cert)
+    texto = xml.decode()
+    assert digest and "<ds:Signature Id=\"SIGN-ACME\">" in texto
+    assert "<cbc:ID>B001-5</cbc:ID>" in texto and ">03</cbc:InvoiceTypeCode>" in texto
+    assert f"<cbc:PayableAmount currencyID=\"PEN\">{sum(l['precio'] for l in lineas):.2f}</cbc:PayableAmount>" in texto
 
 
 @pytest.fixture
@@ -58,12 +101,14 @@ def fake(monkeypatch):
     monkeypatch.setattr(settings, "supabase_url", "https://x.supabase.co")
     monkeypatch.setattr(settings, "supabase_service_role_key", "k")
     monkeypatch.setattr(settings, "boletas_activas", True)
-    monkeypatch.setattr(settings, "nubefact_ruta", "https://api.nubefact.com/api/v1/abc")
-    monkeypatch.setattr(settings, "nubefact_token", "t")
+    for k, v in {"sunat_ruc": "20000000001", "sunat_razon_social": "ACME PEDIDOS SAC", "sunat_ambiente": "beta",
+                 "sunat_certificado_base64": PFX, "sunat_certificado_clave": "123", "smtp_host": "smtp.x",
+                 "smtp_user": "u", "smtp_password": "p"}.items():
+        monkeypatch.setattr(settings, k, v)
     db = {
         "order": {"id": "11111111-aaaa", "customer_id": "u1", "payment_status": "paid", "igv_rate": 0.18,
                   "pricing_breakdown": breakdown_encima(), "order_group_id": None},
-        "boleta": None, "nubefact": [], "patches": [],
+        "boleta": None, "sunat": [], "correos": [], "sunat_resp": {"estado": "aceptada", "codigo": 0, "descripcion": "ok", "notas": [], "cdr_b64": "Q0RS"},
     }
 
     def get(url, headers=None, params=None, timeout=None):
@@ -77,51 +122,74 @@ def fake(monkeypatch):
         raise AssertionError(table)
 
     def post(url, headers=None, params=None, json=None, timeout=None):
-        if url.endswith("rpc/reservar_boleta"):
-            if db["order"]["payment_status"] != "paid":
-                return Resp(400, {"message": "no esta pagado"})
-            if not db["boleta"]:
-                db["boleta"] = {"id": "b1", "serie": json["p_serie"], "numero": 7, "status": "pendiente", "attempts": 0}
-            return Resp(200, db["boleta"])
-        db["nubefact"].append((headers, json))
-        return Resp(200, {"enlace": "https://nf/x", "enlace_del_pdf": "https://nf/x.pdf", "aceptada_por_sunat": True})
+        assert url.endswith("rpc/reservar_boleta")
+        if db["order"]["payment_status"] != "paid":
+            return Resp(400, {"message": "no esta pagado"})
+        if not db["boleta"]:
+            db["boleta"] = {"id": "b1", "serie": json["p_serie"], "numero": 7, "status": "pendiente", "attempts": 0}
+        return Resp(200, dict(db["boleta"]))
 
     def patch(url, headers=None, params=None, json=None, timeout=None):
-        db["patches"].append(json)
         db["boleta"].update(json)
         return Resp(204, None)
 
+    def enviar(url, usuario, clave, nombre, xml, timeout=30):
+        db["sunat"].append((url, usuario, nombre, xml))
+        return dict(db["sunat_resp"])
+
+    import services_correo
     monkeypatch.setattr(sb.requests, "get", get)
     monkeypatch.setattr(sb.requests, "post", post)
     monkeypatch.setattr(sb.requests, "patch", patch)
+    monkeypatch.setattr(sb.sunat, "enviar_a_sunat", enviar)
+    monkeypatch.setattr(services_correo, "enviar_correo", lambda *a, **k: db["correos"].append(a))
     return db
 
 
-def test_emite_y_manda_al_correo(fake):
+def test_emite_a_sunat_y_manda_correo(fake):
     fila = sb.emitir_boleta("11111111-aaaa")
     assert fila["status"] == "emitida"
-    headers, payload = fake["nubefact"][0]
-    assert headers["Authorization"] == 'Token token="t"'
-    assert payload["tipo_de_comprobante"] == 2 and payload["serie"] == "B001" and payload["numero"] == 7
-    assert payload["cliente_email"] == "ana@x.pe" and payload["enviar_automaticamente_al_cliente"] is True
-    assert payload["cliente_tipo_de_documento"] == "1"
-    assert payload["total"] == round(payload["total_gravada"] + payload["total_igv"], 2)
-    assert payload["total"] == round(4 + 3.6 + 1.37 + 1.2, 2)
+    url, usuario, nombre, xml = fake["sunat"][0]
+    assert url == sb.sunat.URL_BETA and usuario == "20000000001MODDATOS"
+    assert nombre == "20000000001-03-B001-7"
+    assert b'<cbc:ID schemeID="1">12345678</cbc:ID>' in xml
+    para, asunto, _, _, adjuntos = fake["correos"][0]
+    assert para == "ana@x.pe" and "B001-7" in asunto
+    assert [a[0] for a in adjuntos] == ["20000000001-03-B001-7.pdf", "20000000001-03-B001-7.xml"]
+    assert adjuntos[0][1].startswith(b"%PDF")
+    assert fake["boleta"]["email_sent_at"]
 
 
-def test_no_emite_dos_veces(fake):
+def test_no_emite_ni_manda_dos_veces(fake):
     sb.emitir_boleta("11111111-aaaa")
     sb.emitir_boleta("11111111-aaaa")
-    assert len(fake["nubefact"]) == 1
+    assert len(fake["sunat"]) == 1 and len(fake["correos"]) == 1
+
+
+def test_reintento_manda_el_mismo_xml(fake):
+    fake["sunat_resp"] = {"estado": "error", "codigo": 0, "descripcion": "SUNAT no respondio", "notas": [], "cdr_b64": None}
+    assert sb.emitir_boleta("11111111-aaaa")["status"] == "error"
+    assert fake["correos"] == []
+    fake["sunat_resp"] = {"estado": "rechazada", "codigo": 1033, "descripcion": "registrado previamente", "notas": [], "cdr_b64": None}
+    assert sb.emitir_boleta("11111111-aaaa")["status"] == "emitida"
+    assert fake["sunat"][0][3] == fake["sunat"][1][3]
+    assert len(fake["correos"]) == 1
+
+
+def test_rechazada_no_se_reintenta(fake):
+    fake["sunat_resp"] = {"estado": "rechazada", "codigo": 2800, "descripcion": "mal", "notas": [], "cdr_b64": None}
+    assert sb.emitir_boleta("11111111-aaaa")["status"] == "rechazada"
+    sb.emitir_boleta("11111111-aaaa")
+    assert len(fake["sunat"]) == 1 and fake["correos"] == []
 
 
 def test_pedido_sin_pagar_no_lleva_boleta(fake):
     fake["order"]["payment_status"] = "pending"
     assert sb.emitir_boleta("11111111-aaaa") is None
-    assert fake["nubefact"] == [] and fake["boleta"] is None
+    assert fake["sunat"] == [] and fake["boleta"] is None
 
 
 def test_apagado_no_hace_nada(fake, monkeypatch):
     monkeypatch.setattr(settings, "boletas_activas", False)
     sb.emitir_boleta_si_corresponde("11111111-aaaa")
-    assert fake["nubefact"] == []
+    assert fake["sunat"] == []

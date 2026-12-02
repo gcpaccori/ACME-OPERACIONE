@@ -284,7 +284,7 @@ class SupabaseCourierPayments:
             self._release_group_orders(order_id, bearer_token)
         except SupabaseCourierError as exc:
             logger.error("release_paid_order: no se pudieron liberar los otros locales de %s: %s", order_id, exc)
-        # Pago confirmado: ACME emite su boleta y Nubefact la manda al correo del comprador.
+        # Pago confirmado: ACME emite su boleta (directo a SUNAT) y se la manda al comprador por correo.
         from services_boletas import emitir_boleta_si_corresponde
 
         emitir_boleta_si_corresponde(order_id)

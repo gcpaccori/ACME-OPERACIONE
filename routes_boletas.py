@@ -36,11 +36,11 @@ def admin_emitir_pendientes(authorization: Optional[str] = Header(default=None))
 def admin_emitir_boleta(order_id: str, authorization: Optional[str] = Header(default=None)):
     _verificar_admin(authorization)
     if not boletas_configuradas():
-        raise HTTPException(status_code=409, detail="Las boletas estan apagadas: faltan BOLETAS_ACTIVAS, NUBEFACT_RUTA o NUBEFACT_TOKEN.")
+        raise HTTPException(status_code=409, detail="Las boletas estan apagadas: faltan BOLETAS_ACTIVAS o los datos de SUNAT (RUC, razon social, certificado, usuario SOL).")
     try:
         fila = emitir_boleta(order_id)
     except BoletaError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not fila:
         raise HTTPException(status_code=400, detail="Este pedido no lleva boleta de ACME (no esta pagado o no tiene cobros de ACME).")
-    return {k: fila.get(k) for k in ("serie", "numero", "status", "total", "pdf_url", "error", "customer_email")}
+    return {k: fila.get(k) for k in ("serie", "numero", "status", "total", "sunat_code", "sunat_description", "error", "customer_email", "email_sent_at", "email_error")}

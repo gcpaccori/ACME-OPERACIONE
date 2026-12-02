@@ -1,25 +1,24 @@
-"""Boletas electronicas de ACME (SUNAT) con Nubefact.
+"""Boletas electronicas de ACME, directo a SUNAT (sin OSE ni PSE).
 
 ACME emite su propia boleta por lo que cobra el en cada pedido pagado:
 envio, recargo por varios locales, condicion en productos, tarifa de servicio
 y comision de pago, con su IGV. La boleta de los productos la emite el local,
 asi que los productos y la propina no van.
 
-Nubefact firma la boleta, la manda a SUNAT y le envia el PDF y el XML al
-correo del comprador (enviar_automaticamente_al_cliente), asi que no hace
-falta otro servicio de correo.
-
 Flujo:
 1. El pago se confirma (Izipay, Yape, Culqi...) -> release_paid_order llama
    a emitir_boleta_si_corresponde(order_id).
 2. public.reservar_boleta() le da al pedido su numero de la serie (una sola
    vez: si se repite, devuelve la misma boleta). Solo pedidos pagados.
-3. Se manda a Nubefact y se guarda el resultado en public.boletas.
-4. Si Nubefact falla, la boleta queda en "error" y el cron diario la reintenta
-   con el mismo numero.
+3. Se arma el XML (UBL 2.1), se firma con el certificado de ACME y se manda a
+   SUNAT (services_sunat). El XML firmado se guarda: un reintento manda el
+   mismo, asi SUNAT nunca recibe dos versiones del mismo numero.
+4. Aceptada: se le manda al comprador el PDF y el XML por correo.
+5. Si SUNAT o el correo fallan, el cron diario reintenta.
 """
 from __future__ import annotations
 
+import base64
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -27,15 +26,15 @@ from typing import Any
 
 import requests
 
+import services_sunat as sunat
 from config import settings
 
 logger = logging.getLogger(__name__)
 
 LIMA_TZ = timezone(timedelta(hours=-5))
-TIPO_BOLETA = 2
-# Nubefact: "El documento indicado ya existe en NubeFacT".
-NUBEFACT_YA_EXISTE = 23
 MAX_INTENTOS = 8
+# SUNAT: "El comprobante fue registrado previamente con otros datos" / ya informado.
+YA_REGISTRADA = (1032, 1033)
 
 # Conceptos del desglose (pricing_breakdown.concepts) que cobra ACME y como
 # salen en la boleta. Los que tienen IGV en la configuracion de cobros.
@@ -54,7 +53,25 @@ class BoletaError(Exception):
 
 
 def boletas_configuradas() -> bool:
-    return bool(settings.boletas_activas and settings.nubefact_ruta and settings.nubefact_token)
+    return bool(
+        settings.boletas_activas and settings.sunat_ruc and settings.sunat_razon_social
+        and settings.sunat_certificado_base64 and (settings.sunat_ambiente == "beta" or settings.sunat_usuario_sol)
+    )
+
+
+def emisor() -> sunat.Emisor:
+    return sunat.Emisor(
+        ruc=settings.sunat_ruc, razon_social=settings.sunat_razon_social,
+        nombre_comercial=settings.sunat_nombre_comercial, direccion=settings.sunat_direccion,
+        ubigeo=settings.sunat_ubigeo, departamento=settings.sunat_departamento,
+        provincia=settings.sunat_provincia, distrito=settings.sunat_distrito,
+    )
+
+
+def _credenciales_sunat() -> tuple[str, str, str]:
+    if settings.sunat_ambiente == "produccion":
+        return sunat.URL_PRODUCCION, settings.sunat_ruc + settings.sunat_usuario_sol, settings.sunat_clave_sol
+    return sunat.URL_BETA, settings.sunat_ruc + "MODDATOS", "moddatos"
 
 
 # ---------------------------------------------------------------------------
@@ -149,109 +166,11 @@ def _cliente(profile: dict[str, Any] | None) -> dict[str, str]:
     profile = profile or {}
     dni = re.sub(r"\D", "", str(profile.get("dni") or ""))
     nombre = " ".join(str(profile.get("full_name") or "").split())[:100]
+    email = str(profile.get("email") or "").strip()
     if len(dni) == 8:
-        return {"tipo": "1", "numero": dni, "nombre": nombre or "CLIENTE", "email": str(profile.get("email") or "")}
+        return {"tipo": "1", "numero": dni, "nombre": nombre or "CLIENTE", "email": email}
     # Sin DNI: "varios" (ventas menores a S/ 700, que es el caso de ACME).
-    return {"tipo": "-", "numero": "-", "nombre": nombre or "CLIENTES VARIOS", "email": str(profile.get("email") or "")}
-
-
-def armar_payload(boleta: dict[str, Any], lineas: list[dict[str, Any]], cliente: dict[str, str],
-                  fecha: datetime, order_id: str, igv_rate: float = 0.18) -> dict[str, Any]:
-    gravada = _r2(sum(l["valor"] for l in lineas))
-    igv = _r2(sum(l["igv"] for l in lineas))
-    total = _r2(sum(l["precio"] for l in lineas))
-    return {
-        "operacion": "generar_comprobante",
-        "tipo_de_comprobante": TIPO_BOLETA,
-        "serie": boleta["serie"],
-        "numero": int(boleta["numero"]),
-        "sunat_transaction": 1,
-        "cliente_tipo_de_documento": cliente["tipo"],
-        "cliente_numero_de_documento": cliente["numero"],
-        "cliente_denominacion": cliente["nombre"],
-        "cliente_direccion": "",
-        "cliente_email": cliente["email"],
-        "cliente_email_1": "",
-        "cliente_email_2": "",
-        "fecha_de_emision": fecha.astimezone(LIMA_TZ).strftime("%d-%m-%Y"),
-        "fecha_de_vencimiento": "",
-        "moneda": 1,
-        "tipo_de_cambio": "",
-        "porcentaje_de_igv": round(igv_rate * 100, 2),
-        "descuento_global": "",
-        "total_descuento": "",
-        "total_anticipo": "",
-        "total_gravada": gravada,
-        "total_inafecta": "",
-        "total_exonerada": "",
-        "total_igv": igv,
-        "total_gratuita": "",
-        "total_otros_cargos": "",
-        "total": total,
-        "percepcion_tipo": "",
-        "percepcion_base_imponible": "",
-        "total_percepcion": "",
-        "total_incluido_percepcion": "",
-        "detraccion": False,
-        "observaciones": f"Pedido {order_id[:8].upper()}. Los productos tienen su propia boleta del local.",
-        "documento_que_se_modifica_tipo": "",
-        "documento_que_se_modifica_serie": "",
-        "documento_que_se_modifica_numero": "",
-        "tipo_de_nota_de_credito": "",
-        "tipo_de_nota_de_debito": "",
-        "enviar_automaticamente_a_la_sunat": True,
-        "enviar_automaticamente_al_cliente": bool(cliente["email"]),
-        "codigo_unico": order_id,
-        "condiciones_de_pago": "",
-        "medio_de_pago": "",
-        "placa_vehiculo": "",
-        "orden_compra_servicio": "",
-        "tabla_personalizada_codigo": "",
-        "formato_de_pdf": "",
-        "items": [
-            {
-                "unidad_de_medida": "ZZ",
-                "codigo": l["codigo"],
-                "descripcion": l["descripcion"],
-                "cantidad": 1,
-                "valor_unitario": l["valor"],
-                "precio_unitario": l["precio"],
-                "descuento": "",
-                "subtotal": l["valor"],
-                "tipo_de_igv": 1,
-                "igv": l["igv"],
-                "total": l["precio"],
-                "anticipo_regularizacion": False,
-                "anticipo_documento_serie": "",
-                "anticipo_documento_numero": "",
-            }
-            for l in lineas
-        ],
-    }
-
-
-# ---------------------------------------------------------------------------
-# Nubefact
-# ---------------------------------------------------------------------------
-
-def _nubefact(payload: dict[str, Any]) -> dict[str, Any]:
-    resp = requests.post(
-        settings.nubefact_ruta,
-        headers={"Authorization": f'Token token="{settings.nubefact_token}"', "Content-Type": "application/json"},
-        json=payload,
-        timeout=25,
-    )
-    try:
-        data = resp.json()
-    except ValueError:
-        data = {"errors": resp.text[:500]}
-    if resp.status_code >= 400 and not data.get("errors"):
-        data["errors"] = f"HTTP {resp.status_code}"
-    return data
-
-
-def _consultar(serie: str, numero: int) -> dict[str, Any]:
-    return _nubefact({"operacion": "consultar_comprobante", "tipo_de_comprobante": TIPO_BOLETA, "serie": serie, "numero": numero})
+    return {"tipo": "0", "numero": "-", "nombre": nombre or "CLIENTES VARIOS", "email": email}
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +196,79 @@ def _pedido_con_desglose(order_id: str) -> dict[str, Any] | None:
     return order
 
 
+def _firmar(boleta: dict[str, Any], lineas: list[dict[str, Any]], cliente: dict[str, str], igv_rate: float) -> dict[str, Any]:
+    """Arma y firma el XML (solo la primera vez; los reintentos mandan el mismo)."""
+    ahora = datetime.now(LIMA_TZ)
+    root = sunat.armar_boleta_xml(
+        emisor(), boleta["serie"], int(boleta["numero"]), ahora.strftime("%Y-%m-%d"), ahora.strftime("%H:%M:%S"),
+        cliente, lineas, igv_pct=round(igv_rate * 100, 2),
+    )
+    key_pem, cert_pem = sunat.cargar_certificado(
+        base64.b64decode(settings.sunat_certificado_base64), settings.sunat_certificado_clave
+    )
+    xml, digest = sunat.firmar_xml(root, key_pem, cert_pem)
+    return {
+        "xml_firmado": xml.decode("utf-8"),
+        "hash": digest,
+        "issue_date": ahora.strftime("%Y-%m-%d"),
+        "total": _r2(sum(l["precio"] for l in lineas)),
+        "total_gravada": _r2(sum(l["valor"] for l in lineas)),
+        "total_igv": _r2(sum(l["igv"] for l in lineas)),
+        "customer_email": cliente["email"] or None,
+        "customer_name": cliente["nombre"],
+        "customer_doc_type": cliente["tipo"],
+        "customer_doc_number": cliente["numero"],
+        "items": lineas,
+    }
+
+
+def _enviar_correo(boleta: dict[str, Any]) -> dict[str, Any]:
+    from services_boleta_pdf import generar_pdf
+    from services_correo import correo_configurado, enviar_correo
+
+    if not boleta.get("customer_email"):
+        return {"email_error": "El pedido no tiene correo."}
+    if not correo_configurado():
+        return {"email_error": "Falta configurar el correo de salida (SMTP)."}
+    em = emisor()
+    serie, numero = boleta["serie"], int(boleta["numero"])
+    fecha_iso = str(boleta.get("issue_date") or "")
+    fecha = "/".join(reversed(fecha_iso.split("-"))) if fecha_iso else ""
+    pdf = generar_pdf(
+        emisor={"ruc": em.ruc, "razon_social": em.razon_social, "nombre_comercial": em.nombre_comercial, "direccion": em.direccion},
+        serie=serie, numero=numero, fecha=fecha,
+        cliente={"tipo": boleta["customer_doc_type"], "numero": boleta["customer_doc_number"], "nombre": boleta["customer_name"]},
+        lineas=boleta["items"], gravada=boleta["total_gravada"], igv=boleta["total_igv"], total=boleta["total"],
+        letras=sunat.monto_en_letras(boleta["total"]),
+        qr=sunat.texto_qr(em.ruc, serie, numero, boleta["total_igv"], boleta["total"], fecha_iso,
+                          boleta["customer_doc_type"], boleta["customer_doc_number"], boleta.get("hash") or ""),
+        hash_=boleta.get("hash") or "",
+        observaciones="Los productos del pedido tienen su propia boleta, emitida por el local.",
+    )
+    nombre = sunat.nombre_archivo(em.ruc, serie, numero)
+    texto = (
+        f"Hola {boleta['customer_name']},\n\nGracias por tu compra en {em.nombre_comercial}. "
+        f"Te enviamos tu boleta electrónica {serie}-{numero} por S/ {boleta['total']:.2f} "
+        "(envío, tarifa de servicio y comisión de pago). La boleta de los productos la emite el local.\n\n"
+        f"{em.razon_social} - RUC {em.ruc}"
+    )
+    html = (
+        f"<p>Hola {boleta['customer_name']},</p><p>Gracias por tu compra en <b>{em.nombre_comercial}</b>. "
+        f"Adjuntamos tu boleta electrónica <b>{serie}-{numero}</b> por <b>S/ {boleta['total']:.2f}</b> "
+        "(envío, tarifa de servicio y comisión de pago). La boleta de los productos la emite el local.</p>"
+        f"<p style='color:#666;font-size:12px'>{em.razon_social} · RUC {em.ruc}</p>"
+    )
+    try:
+        enviar_correo(
+            boleta["customer_email"], f"Tu boleta electrónica {serie}-{numero} - {em.nombre_comercial}", texto, html,
+            [(f"{nombre}.pdf", pdf, "application/pdf"), (f"{nombre}.xml", boleta["xml_firmado"].encode("utf-8"), "application/xml")],
+        )
+    except Exception as exc:
+        logger.error("boleta %s-%s: no se pudo enviar el correo: %s", serie, numero, exc)
+        return {"email_error": str(exc)[:500]}
+    return {"email_sent_at": datetime.now(timezone.utc).isoformat(), "email_error": None}
+
+
 def emitir_boleta(order_id: str) -> dict[str, Any] | None:
     """Emite (o reintenta) la boleta del pedido. Devuelve la fila de boletas, o None si no corresponde."""
     order = _pedido_con_desglose(order_id)
@@ -298,58 +290,52 @@ def emitir_boleta(order_id: str) -> dict[str, Any] | None:
 
     order_id = str(order["id"])
     boleta = _reservar(order_id)
-    if boleta.get("status") in ("emitida", "anulada"):
+    if boleta.get("status") in ("anulada", "rechazada"):
         return boleta
-    if int(boleta.get("attempts") or 0) >= MAX_INTENTOS:
-        logger.error("boleta %s-%s: se agotaron los reintentos", boleta.get("serie"), boleta.get("numero"))
-        return boleta
+    cambios: dict[str, Any] = {}
 
-    profiles = _sb_get("profiles", {"select": "full_name,email,dni", "user_id": f"eq.{order.get('customer_id')}", "limit": "1"}) \
-        if order.get("customer_id") else []
-    cliente = _cliente(profiles[0] if profiles else None)
-    fecha = datetime.now(timezone.utc)
-    payload = armar_payload(boleta, lineas, cliente, fecha, order_id, igv_rate)
-
-    try:
-        resp = _nubefact(payload)
-        if resp.get("errors") and resp.get("codigo") == NUBEFACT_YA_EXISTE:
-            resp = _consultar(boleta["serie"], int(boleta["numero"]))
-    except requests.RequestException as exc:
-        resp = {"errors": f"Nubefact no respondio: {exc}"}
-
-    ok = not resp.get("errors") and bool(resp.get("enlace") or resp.get("enlace_del_pdf"))
-    now = datetime.now(timezone.utc).isoformat()
-    cambios: dict[str, Any] = {
-        "status": "emitida" if ok else "error",
-        "attempts": int(boleta.get("attempts") or 0) + 1,
-        "total": payload["total"],
-        "total_gravada": payload["total_gravada"],
-        "total_igv": payload["total_igv"],
-        "customer_email": cliente["email"] or None,
-        "customer_name": cliente["nombre"],
-        "customer_doc_type": cliente["tipo"],
-        "customer_doc_number": cliente["numero"],
-        "items": payload["items"],
-        "request_json": payload,
-        "response_json": resp,
-        "error": None if ok else str(resp.get("errors"))[:1000],
-        "updated_at": now,
-    }
-    if ok:
+    if boleta.get("status") != "emitida":
+        if int(boleta.get("attempts") or 0) >= MAX_INTENTOS:
+            logger.error("boleta %s-%s: se agotaron los reintentos", boleta.get("serie"), boleta.get("numero"))
+            return boleta
+        if not boleta.get("xml_firmado"):
+            profiles = _sb_get("profiles", {"select": "full_name,email,dni", "user_id": f"eq.{order.get('customer_id')}", "limit": "1"}) \
+                if order.get("customer_id") else []
+            cambios.update(_firmar(boleta, lineas, _cliente(profiles[0] if profiles else None), igv_rate))
+            boleta = {**boleta, **cambios}
+        url, usuario, clave = _credenciales_sunat()
+        nombre = sunat.nombre_archivo(settings.sunat_ruc, boleta["serie"], int(boleta["numero"]))
+        try:
+            r = sunat.enviar_a_sunat(url, usuario, clave, nombre, boleta["xml_firmado"].encode("utf-8"))
+        except Exception as exc:
+            r = {"estado": "error", "codigo": 0, "descripcion": f"SUNAT no respondio: {exc}", "notas": [], "cdr_b64": None}
+        if r["codigo"] in YA_REGISTRADA:
+            r["estado"] = "aceptada"  # mismo XML ya enviado antes (p. ej. se corto la respuesta)
+        estado = {"aceptada": "emitida", "observada": "emitida", "rechazada": "rechazada"}.get(r["estado"], "error")
         cambios.update({
-            "pdf_url": resp.get("enlace_del_pdf"),
-            "xml_url": resp.get("enlace_del_xml"),
-            "enlace": resp.get("enlace"),
-            "sunat_accepted": resp.get("aceptada_por_sunat"),
-            "sunat_description": resp.get("sunat_description"),
-            "emitted_at": now,
+            "status": estado,
+            "attempts": int(boleta.get("attempts") or 0) + 1,
+            "sunat_code": r["codigo"],
+            "sunat_description": (r["descripcion"] + (" | " + " | ".join(r["notas"]) if r["notas"] else ""))[:1000],
+            "sunat_accepted": estado == "emitida",
+            "cdr_b64": r.get("cdr_b64") or boleta.get("cdr_b64"),
+            "error": None if estado == "emitida" else r["descripcion"][:1000],
+            "emitted_at": datetime.now(timezone.utc).isoformat() if estado == "emitida" else None,
         })
-    _sb_patch("boletas", {"id": f"eq.{boleta['id']}"}, cambios)
-    if ok:
-        logger.info("boleta emitida %s-%s pedido=%s total=%s", boleta["serie"], boleta["numero"], order_id, payload["total"])
-    else:
-        logger.error("boleta con error %s-%s pedido=%s: %s", boleta["serie"], boleta["numero"], order_id, cambios["error"])
-    return {**boleta, **cambios}
+        boleta = {**boleta, **cambios}
+        if estado == "emitida":
+            logger.info("boleta aceptada por SUNAT %s-%s pedido=%s total=%s", boleta["serie"], boleta["numero"], order_id, boleta.get("total"))
+        else:
+            logger.error("boleta %s %s-%s pedido=%s: %s", estado, boleta["serie"], boleta["numero"], order_id, r["descripcion"])
+
+    if boleta.get("status") == "emitida" and not boleta.get("email_sent_at"):
+        cambios.update(_enviar_correo(boleta))
+        boleta = {**boleta, **cambios}
+
+    if cambios:
+        cambios["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _sb_patch("boletas", {"id": f"eq.{boleta['id']}"}, cambios)
+    return boleta
 
 
 def emitir_boleta_si_corresponde(order_id: str) -> None:
@@ -363,7 +349,7 @@ def emitir_boleta_si_corresponde(order_id: str) -> None:
 
 
 def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
-    """Reintento: boletas en error/pendiente y pedidos pagados sin boleta."""
+    """Reintento: boletas sin aceptar, correos sin enviar y pedidos pagados sin boleta."""
     resultado = {"revisados": 0, "emitidas": 0, "con_error": 0, "omitidos": 0}
     if not boletas_configuradas():
         resultado["apagado"] = True
@@ -373,6 +359,12 @@ def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
         str(r["order_id"]) for r in _sb_get("boletas", {
             "select": "order_id", "status": "in.(pendiente,error)",
             "attempts": f"lt.{MAX_INTENTOS}", "order": "created_at.asc", "limit": str(limite),
+        })
+    ]
+    ids += [
+        str(r["order_id"]) for r in _sb_get("boletas", {
+            "select": "order_id", "status": "eq.emitida", "email_sent_at": "is.null",
+            "customer_email": "not.is.null", "order": "created_at.asc", "limit": str(limite),
         })
     ]
     params = {
@@ -388,7 +380,11 @@ def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
         }
         ids += [oid for oid in pagados if oid not in con_boleta]
 
-    for oid in ids[:limite]:
+    vistos: set[str] = set()
+    for oid in ids:
+        if oid in vistos or len(vistos) >= limite:
+            continue
+        vistos.add(oid)
         resultado["revisados"] += 1
         try:
             fila = emitir_boleta(oid)
