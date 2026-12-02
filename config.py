@@ -136,6 +136,40 @@ class Settings(BaseSettings):
     # Solo sirve para el desglose interno del admin (cuanto le queda a ACME).
     yape_directo_cost_rate: float = float(os.getenv("YAPE_DIRECTO_COST_RATE", "0.0298"))
 
+    # Boletas electronicas de ACME directo a SUNAT (SEE - Del Contribuyente).
+    # El backend arma la boleta (UBL 2.1), la firma con el certificado de ACME,
+    # la manda a SUNAT y le envia el PDF y el XML al comprador por correo.
+    # Apagado mientras BOLETAS_ACTIVAS no sea true.
+    boletas_activas: bool = os.getenv("BOLETAS_ACTIVAS", "false").strip().lower() in {"1", "true", "yes", "on"}
+    # beta = ambiente de pruebas de SUNAT (no vale); produccion = de verdad.
+    sunat_ambiente: str = os.getenv("SUNAT_AMBIENTE", "beta")
+    sunat_ruc: str = os.getenv("SUNAT_RUC", "")
+    sunat_razon_social: str = os.getenv("SUNAT_RAZON_SOCIAL", "")
+    sunat_nombre_comercial: str = os.getenv("SUNAT_NOMBRE_COMERCIAL", "ACME Pedidos")
+    sunat_direccion: str = os.getenv("SUNAT_DIRECCION", "")
+    sunat_ubigeo: str = os.getenv("SUNAT_UBIGEO", "")
+    sunat_departamento: str = os.getenv("SUNAT_DEPARTAMENTO", "")
+    sunat_provincia: str = os.getenv("SUNAT_PROVINCIA", "")
+    sunat_distrito: str = os.getenv("SUNAT_DISTRITO", "")
+    # Usuario SOL secundario (sin el RUC delante) y su clave. En beta: MODDATOS / moddatos.
+    sunat_usuario_sol: str = os.getenv("SUNAT_USUARIO_SOL", "")
+    sunat_clave_sol: str = os.getenv("SUNAT_CLAVE_SOL", "")
+    # Certificado digital .pfx/.p12 en base64 y su contrasena.
+    sunat_certificado_base64: str = os.getenv("SUNAT_CERTIFICADO_BASE64", "")
+    sunat_certificado_clave: str = os.getenv("SUNAT_CERTIFICADO_CLAVE", "")
+    # Serie de las boletas: B + 3 letras/numeros.
+    boleta_serie: str = os.getenv("BOLETA_SERIE", "B001")
+    # Solo pedidos pagados desde esta fecha (AAAA-MM-DD) entran al reintento diario.
+    boletas_desde: str = os.getenv("BOLETAS_DESDE", "")
+    # Correo de salida (SMTP): Gmail con contrasena de aplicacion, Resend, Zoho...
+    smtp_host: str = os.getenv("SMTP_HOST", "")
+    smtp_port: int = int(os.getenv("SMTP_PORT", "465"))
+    smtp_user: str = os.getenv("SMTP_USER", "")
+    smtp_password: str = os.getenv("SMTP_PASSWORD", "")
+    correo_remitente: str = os.getenv("CORREO_REMITENTE", "")
+    # Vercel lo manda como "Authorization: Bearer <CRON_SECRET>" en los cron.
+    cron_secret: str = os.getenv("CRON_SECRET", "")
+
     @field_validator("debug", "skip_legacy_db_init", mode="before")
     @classmethod
     def parse_bool_like(cls, value):
