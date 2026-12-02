@@ -136,6 +136,20 @@ class Settings(BaseSettings):
     # Solo sirve para el desglose interno del admin (cuanto le queda a ACME).
     yape_directo_cost_rate: float = float(os.getenv("YAPE_DIRECTO_COST_RATE", "0.0298"))
 
+    # Boletas electronicas de ACME (SUNAT) con Nubefact. Nubefact firma la
+    # boleta, la manda a SUNAT y le envia el PDF al correo del comprador.
+    # RUTA y TOKEN salen de nubefact.com > API (integracion). Apagado mientras
+    # BOLETAS_ACTIVAS no sea true.
+    boletas_activas: bool = os.getenv("BOLETAS_ACTIVAS", "false").strip().lower() in {"1", "true", "yes", "on"}
+    nubefact_ruta: str = os.getenv("NUBEFACT_RUTA", "")
+    nubefact_token: str = os.getenv("NUBEFACT_TOKEN", "")
+    # Serie de las boletas: B + 3 letras/numeros (en el modo de prueba de Nubefact suele ser BBB1).
+    boleta_serie: str = os.getenv("BOLETA_SERIE", "B001")
+    # Solo pedidos pagados desde esta fecha (AAAA-MM-DD) entran al reintento diario.
+    boletas_desde: str = os.getenv("BOLETAS_DESDE", "")
+    # Vercel lo manda como "Authorization: Bearer <CRON_SECRET>" en los cron.
+    cron_secret: str = os.getenv("CRON_SECRET", "")
+
     @field_validator("debug", "skip_legacy_db_init", mode="before")
     @classmethod
     def parse_bool_like(cls, value):

@@ -9,6 +9,7 @@ import routes_admin_refunds
 import routes_admin_yape
 import routes_admin_pricing
 import routes_guest_checkout
+import routes_boletas
 import logging
 
 # Configurar logging
@@ -51,6 +52,7 @@ app.include_router(routes_admin_refunds.router)
 app.include_router(routes_admin_yape.router)
 app.include_router(routes_admin_pricing.router)
 app.include_router(routes_guest_checkout.router)
+app.include_router(routes_boletas.router)
 
 # Health check
 @app.get("/health")
