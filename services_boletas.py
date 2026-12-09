@@ -399,3 +399,32 @@ def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
         else:
             resultado["con_error"] += 1
     return resultado
+
+
+def boleta_de_prueba(para: str) -> dict[str, Any]:
+    """Solo en ambiente beta: emite una boleta de ejemplo (no toca pedidos ni la
+    tabla de boletas) en el ambiente de pruebas de SUNAT y la manda a `para`.
+    Sirve para comprobar certificado, usuario y correo sin datos reales."""
+    import random
+
+    if settings.sunat_ambiente != "beta":
+        raise BoletaError("La boleta de prueba solo funciona con SUNAT_AMBIENTE=beta.")
+    breakdown = {
+        "total": 30 + 4 + 3.6 + 1.37 + 1.2,
+        "concepts": [
+            {"key": "products", "amount": 30}, {"key": "delivery", "amount": 4},
+            {"key": "service_fee", "amount": 3.6}, {"key": "igv", "amount": 1.37},
+            {"key": "gateway", "amount": 1.2},
+        ],
+    }
+    lineas = lineas_acme(breakdown, 0.18)
+    boleta: dict[str, Any] = {"serie": settings.boleta_serie, "numero": random.randint(900000, 999999)}
+    boleta.update(_firmar(boleta, lineas, {"tipo": "0", "numero": "-", "nombre": "CLIENTE DE PRUEBA", "email": para}, 0.18))
+    url, usuario, clave = _credenciales_sunat()
+    r = sunat.enviar_a_sunat(url, usuario, clave,
+                             sunat.nombre_archivo(settings.sunat_ruc, boleta["serie"], int(boleta["numero"])),
+                             boleta["xml_firmado"].encode("utf-8"))
+    resultado = {"serie": boleta["serie"], "numero": boleta["numero"], "sunat": r["estado"], "sunat_descripcion": r["descripcion"]}
+    if r["estado"] in ("aceptada", "observada"):
+        resultado.update(_enviar_correo(boleta))
+    return resultado

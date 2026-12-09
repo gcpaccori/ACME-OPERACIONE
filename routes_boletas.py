@@ -9,7 +9,7 @@ from fastapi import APIRouter, Header, HTTPException
 
 from config import settings
 from routes_admin_pricing import _verificar_admin
-from services_boletas import BoletaError, boletas_configuradas, emitir_boleta, emitir_pendientes
+from services_boletas import BoletaError, boleta_de_prueba, boletas_configuradas, emitir_boleta, emitir_pendientes
 
 router = APIRouter(tags=["boletas"])
 logger = logging.getLogger(__name__)
@@ -24,6 +24,18 @@ def cron_boletas(authorization: Optional[str] = Header(default=None)):
     resultado = emitir_pendientes()
     logger.info("boletas_cron %s", resultado)
     return resultado
+
+
+@router.post("/api/boletas/prueba")
+def boleta_prueba(para: str, authorization: Optional[str] = Header(default=None)):
+    """Boleta de ejemplo en el ambiente de pruebas de SUNAT, enviada a `para`. Con CRON_SECRET."""
+    esperado = f"Bearer {settings.cron_secret}"
+    if not settings.cron_secret or not hmac.compare_digest(authorization or "", esperado):
+        raise HTTPException(status_code=401, detail="No autorizado.")
+    try:
+        return boleta_de_prueba(para.strip())
+    except BoletaError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/api/admin/boletas/emitir-pendientes")
