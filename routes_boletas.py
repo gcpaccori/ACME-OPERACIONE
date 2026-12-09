@@ -26,11 +26,13 @@ def cron_boletas(authorization: Optional[str] = Header(default=None)):
     return resultado
 
 
-@router.post("/api/boletas/prueba")
-def boleta_prueba(para: str, authorization: Optional[str] = Header(default=None)):
-    """Boleta de ejemplo en el ambiente de pruebas de SUNAT, enviada a `para`. Con CRON_SECRET."""
+@router.api_route("/api/boletas/prueba", methods=["GET", "POST"])
+def boleta_prueba(para: str, secreto: str = "", authorization: Optional[str] = Header(default=None)):
+    """Boleta de ejemplo en el ambiente de pruebas de SUNAT, enviada a `para`. Con CRON_SECRET
+    (en Authorization o en ?secreto=). Solo funciona con SUNAT_AMBIENTE=beta."""
     esperado = f"Bearer {settings.cron_secret}"
-    if not settings.cron_secret or not hmac.compare_digest(authorization or "", esperado):
+    dado = authorization or (f"Bearer {secreto}" if secreto else "")
+    if not settings.cron_secret or not hmac.compare_digest(dado, esperado):
         raise HTTPException(status_code=401, detail="No autorizado.")
     try:
         return boleta_de_prueba(para.strip())
