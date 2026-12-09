@@ -167,6 +167,8 @@ class Settings(BaseSettings):
     smtp_user: str = os.getenv("SMTP_USER", "")
     smtp_password: str = os.getenv("SMTP_PASSWORD", "")
     correo_remitente: str = os.getenv("CORREO_REMITENTE", "")
+    # A donde llegan las respuestas de los clientes (opcional).
+    correo_responder_a: str = os.getenv("CORREO_RESPONDER_A", "")
     # Vercel lo manda como "Authorization: Bearer <CRON_SECRET>" en los cron.
     cron_secret: str = os.getenv("CRON_SECRET", "")
 

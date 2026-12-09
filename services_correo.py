@@ -18,6 +18,8 @@ def enviar_correo(para: str, asunto: str, texto: str, html: str, adjuntos: list[
     msg["From"] = settings.correo_remitente or settings.smtp_user
     msg["To"] = para
     msg["Subject"] = asunto
+    if settings.correo_responder_a:
+        msg["Reply-To"] = settings.correo_responder_a
     msg.set_content(texto)
     msg.add_alternative(html, subtype="html")
     for nombre, contenido, mime in adjuntos:
