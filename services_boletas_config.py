@@ -53,6 +53,8 @@ def _por_defecto() -> dict[str, Any]:
 
 
 CAMPOS = tuple(_por_defecto().keys())
+# Se pueden dejar vacios desde el admin; los demas, vacios, toman lo del entorno.
+OPCIONALES = ("desde", "correo_responder_a", "nota_correo")
 
 
 class ConfigError(ValueError):
@@ -97,7 +99,10 @@ def cargar_config(forzar: bool = False) -> dict[str, Any]:
     if fila:
         for k in CAMPOS:
             v = fila.get(k)
-            if v is not None and v != "":
+            if k in OPCIONALES and k in fila:
+                # Guardado vacio = vacio a proposito (sin nota, sin fecha de corte).
+                base[k] = (v or None) if k == "desde" else (v or "")
+            elif v is not None and v != "":
                 base[k] = v
     base["_guardada"] = guardada
     base["_updated_at"] = (fila or {}).get("updated_at")

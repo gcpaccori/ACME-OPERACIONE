@@ -55,9 +55,11 @@ class BoletaError(Exception):
 
 def boletas_configuradas() -> bool:
     """Prendidas en el admin, permitido en este servidor (BOLETAS_ACTIVAS) y con lo necesario."""
+    if not settings.boletas_activas:  # sin tocar la red: el pago no espera
+        return False
     c = cargar_config()
     return bool(
-        settings.boletas_activas and c["activas"] and c["ruc"] and c["razon_social"]
+        c["activas"] and c["ruc"] and c["razon_social"]
         and settings.sunat_certificado_base64
         and (c["ambiente"] == "beta" or (settings.sunat_usuario_sol and settings.sunat_clave_sol))
     )
@@ -228,11 +230,43 @@ def _firmar(boleta: dict[str, Any], lineas: list[dict[str, Any]], cliente: dict[
     }
 
 
+def emisor_de_xml(xml_firmado: str | None) -> sunat.Emisor:
+    """El emisor tal como quedo en el XML firmado (lo que acepto SUNAT). Si el
+    admin cambia los datos despues, las boletas viejas no cambian."""
+    actual = emisor()
+    if not xml_firmado:
+        return actual
+    try:
+        from lxml import etree
+
+        root = etree.fromstring(xml_firmado.encode("utf-8"))
+        ns = {"cac": sunat.CAC.strip("{}"), "cbc": sunat.CBC.strip("{}")}
+        party = root.find("cac:AccountingSupplierParty/cac:Party", ns)
+
+        def txt(path: str, defecto: str) -> str:
+            el = party.find(path, ns) if party is not None else None
+            return el.text if el is not None and el.text else defecto
+
+        return sunat.Emisor(
+            ruc=txt("cac:PartyIdentification/cbc:ID", actual.ruc),
+            razon_social=txt("cac:PartyLegalEntity/cbc:RegistrationName", actual.razon_social),
+            nombre_comercial=txt("cac:PartyName/cbc:Name", actual.nombre_comercial),
+            direccion=txt("cac:PartyLegalEntity/cac:RegistrationAddress/cac:AddressLine/cbc:Line", actual.direccion),
+            ubigeo=txt("cac:PartyLegalEntity/cac:RegistrationAddress/cbc:ID", actual.ubigeo),
+            departamento=txt("cac:PartyLegalEntity/cac:RegistrationAddress/cbc:CountrySubentity", actual.departamento),
+            provincia=txt("cac:PartyLegalEntity/cac:RegistrationAddress/cbc:CityName", actual.provincia),
+            distrito=txt("cac:PartyLegalEntity/cac:RegistrationAddress/cbc:District", actual.distrito),
+        )
+    except Exception as exc:
+        logger.warning("boleta: no se pudo leer el emisor del XML: %s", exc)
+        return actual
+
+
 def pdf_de_boleta(boleta: dict[str, Any]) -> tuple[str, bytes]:
     """(nombre de archivo sin extension, PDF) de una boleta ya firmada."""
     from services_boleta_pdf import generar_pdf
 
-    em = emisor()
+    em = emisor_de_xml(boleta.get("xml_firmado"))
     serie, numero = boleta["serie"], int(boleta["numero"])
     fecha_iso = str(boleta.get("issue_date") or "")
     fecha = "/".join(reversed(fecha_iso.split("-"))) if fecha_iso else ""
@@ -258,7 +292,7 @@ def _enviar_correo(boleta: dict[str, Any], para: str | None = None) -> dict[str,
         return {"email_error": "El pedido no tiene correo."}
     if not correo_configurado():
         return {"email_error": "Falta configurar el correo de salida (SMTP)."}
-    em = emisor()
+    em = emisor_de_xml(boleta.get("xml_firmado"))
     c = cargar_config()
     serie, numero = boleta["serie"], int(boleta["numero"])
     total = float(boleta["total"])
@@ -517,7 +551,7 @@ def archivo_de_pedido(order_id: str, tipo: str) -> tuple[str, bytes, str]:
     boleta = _boleta_de_pedido(order_id)
     if not boleta.get("xml_firmado"):
         raise BoletaError("La boleta todavia no se armo.")
-    nombre = sunat.nombre_archivo(emisor().ruc, boleta["serie"], int(boleta["numero"]))
+    nombre = sunat.nombre_archivo(emisor_de_xml(boleta["xml_firmado"]).ruc, boleta["serie"], int(boleta["numero"]))
     if tipo == "xml":
         return f"{nombre}.xml", boleta["xml_firmado"].encode("utf-8"), "application/xml"
     if tipo == "cdr":

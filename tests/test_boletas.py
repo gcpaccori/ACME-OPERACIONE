@@ -253,3 +253,30 @@ def test_validacion_de_config():
     for malo in ({"serie": "F001"}, {"ambiente": "real"}, {"ruc": "123"}, {"razon_social": ""}):
         with pytest.raises(ConfigError):
             validar(malo)
+
+
+def test_vacio_guardado_en_el_admin_no_vuelve_al_entorno(fake, monkeypatch):
+    from services_boletas_config import cargar_config, limpiar_cache
+    monkeypatch.setattr(settings, "boletas_desde", "2026-01-01")
+    fake["config"] = [{"id": "global", "nota_correo": "", "desde": None, "serie": None}]
+    limpiar_cache()
+    c = cargar_config()
+    assert c["nota_correo"] == "" and c["desde"] is None and c["serie"] == settings.boleta_serie
+
+
+def test_boleta_vieja_conserva_el_emisor_con_el_que_se_firmo(fake):
+    from services_boletas_config import limpiar_cache
+    sb.emitir_boleta("11111111-aaaa")
+    fake["config"] = [{"id": "global", "ruc": "20999999999", "razon_social": "OTRA SAC"}]
+    limpiar_cache()
+    nombre, _, _ = sb.archivo_de_pedido("11111111-aaaa", "pdf")
+    assert nombre == "20000000001-03-B001-7.pdf"
+    assert sb.emisor_de_xml(fake["boleta"]["xml_firmado"]).razon_social == "ACME PEDIDOS SAC"
+
+
+def test_servidor_apagado_no_consulta_la_config(fake, monkeypatch):
+    import services_boletas_config as cfg
+    monkeypatch.setattr(settings, "boletas_activas", False)
+    monkeypatch.setattr(cfg, "cargar_config", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no debe leer")))
+    monkeypatch.setattr(sb, "cargar_config", cfg.cargar_config)
+    assert sb.boletas_configuradas() is False
