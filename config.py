@@ -171,6 +171,10 @@ class Settings(BaseSettings):
     correo_responder_a: str = os.getenv("CORREO_RESPONDER_A", "")
     # Vercel lo manda como "Authorization: Bearer <CRON_SECRET>" en los cron.
     cron_secret: str = os.getenv("CRON_SECRET", "")
+    # Servidor que emite las boletas cuando este no tiene el certificado ni la
+    # clave SOL: se le pide la boleta por HTTP (con su CRON_SECRET).
+    boletas_remoto_url: str = os.getenv("BOLETAS_REMOTO_URL", "").strip().rstrip("/")
+    boletas_remoto_secreto: str = os.getenv("BOLETAS_REMOTO_SECRETO", "")
 
     @field_validator("debug", "skip_legacy_db_init", mode="before")
     @classmethod

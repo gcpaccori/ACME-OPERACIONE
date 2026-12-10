@@ -390,8 +390,39 @@ def emitir_boleta(order_id: str) -> dict[str, Any] | None:
     return boleta
 
 
+def emite_en_otro_servidor() -> bool:
+    """Este servidor no tiene el certificado pero sabe a que servidor pedirle la boleta."""
+    return bool(settings.boletas_remoto_url and settings.boletas_remoto_secreto and not settings.sunat_certificado_base64)
+
+
+def pedir_al_servidor_de_boletas(ruta: str, timeout: float = 25) -> dict[str, Any]:
+    """POST al servidor que emite (ruta como "/api/boletas/emitir/<id>")."""
+    try:
+        resp = requests.post(
+            f"{settings.boletas_remoto_url}{ruta}",
+            headers={"Authorization": f"Bearer {settings.boletas_remoto_secreto}"},
+            timeout=timeout,
+        )
+    except Exception as exc:
+        raise BoletaError(f"El servidor de boletas no respondio: {exc}") from exc
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    if resp.status_code >= 400:
+        detalle = data.get("detail") if isinstance(data, dict) else None
+        raise BoletaError(str(detalle or f"El servidor de boletas respondio {resp.status_code}."))
+    return data if isinstance(data, dict) else {}
+
+
 def emitir_boleta_si_corresponde(order_id: str) -> None:
     """Para llamar cuando se confirma un pago. Nunca rompe el flujo del pago."""
+    if settings.boletas_activas and emite_en_otro_servidor():
+        try:
+            pedir_al_servidor_de_boletas(f"/api/boletas/emitir/{order_id}")
+        except Exception as exc:  # el cron diario del otro servidor la reintenta
+            logger.error("boleta: el servidor de boletas no la emitio para %s: %s", order_id, exc)
+        return
     if not boletas_configuradas():
         return
     try:
