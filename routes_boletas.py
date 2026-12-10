@@ -11,8 +11,8 @@ from pydantic import BaseModel, Field
 from config import settings
 from routes_admin_pricing import _verificar_admin
 from services_boletas import (
-    BoletaError, archivo_de_pedido, boleta_de_prueba, boletas_configuradas, emitir_boleta, emitir_pendientes,
-    listar_boletas, reenviar_correo,
+    BoletaError, archivo_de_pedido, boleta_de_prueba, boletas_configuradas, emite_en_otro_servidor, emitir_boleta,
+    emitir_pendientes, listar_boletas, pedir_al_servidor_de_boletas, reenviar_correo,
 )
 from services_boletas_config import CAMPOS, ConfigError, cargar_config, estado_secretos, guardar_config
 
@@ -29,6 +29,38 @@ def cron_boletas(authorization: Optional[str] = Header(default=None)):
     resultado = emitir_pendientes()
     logger.info("boletas_cron %s", resultado)
     return resultado
+
+
+def _verificar_secreto(authorization: Optional[str]) -> None:
+    esperado = f"Bearer {settings.cron_secret}"
+    if not settings.cron_secret or not hmac.compare_digest(authorization or "", esperado):
+        raise HTTPException(status_code=401, detail="No autorizado.")
+
+
+def _resumen(fila: dict) -> dict:
+    return {k: fila.get(k) for k in ("serie", "numero", "status", "total", "sunat_code", "sunat_description", "error",
+                                      "customer_email", "email_sent_at", "email_error")}
+
+
+@router.post("/api/boletas/emitir/{order_id}")
+def emitir_desde_otro_servidor(order_id: str, authorization: Optional[str] = Header(default=None)):
+    """Lo llama el backend de pagos que no tiene el certificado, al confirmarse un pago."""
+    _verificar_secreto(authorization)
+    if not boletas_configuradas():
+        raise HTTPException(status_code=409, detail="Las boletas estan apagadas o falta el certificado en el servidor de boletas.")
+    try:
+        fila = emitir_boleta(order_id)
+    except BoletaError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not fila:
+        return {"status": "no_corresponde"}
+    return _resumen(fila)
+
+
+@router.post("/api/boletas/emitir-pendientes")
+def emitir_pendientes_desde_otro_servidor(authorization: Optional[str] = Header(default=None)):
+    _verificar_secreto(authorization)
+    return emitir_pendientes()
 
 
 @router.api_route("/api/boletas/prueba", methods=["GET", "POST"])
@@ -48,12 +80,22 @@ def boleta_prueba(para: str, secreto: str = "", authorization: Optional[str] = H
 @router.post("/api/admin/boletas/emitir-pendientes")
 def admin_emitir_pendientes(authorization: Optional[str] = Header(default=None)):
     _verificar_admin(authorization)
+    if emite_en_otro_servidor():
+        try:
+            return pedir_al_servidor_de_boletas("/api/boletas/emitir-pendientes", timeout=55)
+        except BoletaError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
     return emitir_pendientes()
 
 
 @router.post("/api/admin/boletas/{order_id}/emitir")
 def admin_emitir_boleta(order_id: str, authorization: Optional[str] = Header(default=None)):
     _verificar_admin(authorization)
+    if emite_en_otro_servidor():
+        try:
+            return pedir_al_servidor_de_boletas(f"/api/boletas/emitir/{order_id}")
+        except BoletaError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not boletas_configuradas():
         raise HTTPException(status_code=409, detail="Las boletas estan apagadas: faltan BOLETAS_ACTIVAS o los datos de SUNAT (RUC, razon social, certificado, usuario SOL).")
     try:
@@ -88,8 +130,9 @@ def _config_publica() -> dict:
         "guardada": c.get("_guardada", False),
         "updated_at": c.get("_updated_at"),
         "updated_by": c.get("_updated_by"),
-        "secretos": estado_secretos(),
-        "funcionando": boletas_configuradas(),
+        "secretos": {**estado_secretos(), "remoto": settings.boletas_remoto_url if emite_en_otro_servidor() else ""},
+        "funcionando": boletas_configuradas()
+        or bool(emite_en_otro_servidor() and settings.boletas_activas and c.get("activas")),
     }
 
 

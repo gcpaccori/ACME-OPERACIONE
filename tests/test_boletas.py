@@ -280,3 +280,41 @@ def test_servidor_apagado_no_consulta_la_config(fake, monkeypatch):
     monkeypatch.setattr(cfg, "cargar_config", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no debe leer")))
     monkeypatch.setattr(sb, "cargar_config", cfg.cargar_config)
     assert sb.boletas_configuradas() is False
+
+
+def test_sin_certificado_pide_la_boleta_al_otro_servidor(fake, monkeypatch):
+    monkeypatch.setattr(settings, "sunat_certificado_base64", "")
+    monkeypatch.setattr(settings, "boletas_remoto_url", "https://boletas.test")
+    monkeypatch.setattr(settings, "boletas_remoto_secreto", "s3")
+    llamadas = []
+
+    def post(url, headers=None, params=None, json=None, timeout=None):
+        llamadas.append((url, headers))
+        return Resp(200, {"status": "emitida"})
+
+    monkeypatch.setattr(sb.requests, "post", post)
+    sb.emitir_boleta_si_corresponde("11111111-aaaa")
+    assert llamadas == [("https://boletas.test/api/boletas/emitir/11111111-aaaa", {"Authorization": "Bearer s3"})]
+    assert fake["sunat"] == []
+
+
+def test_el_otro_servidor_caido_no_rompe_el_pago(fake, monkeypatch):
+    monkeypatch.setattr(settings, "sunat_certificado_base64", "")
+    monkeypatch.setattr(settings, "boletas_remoto_url", "https://boletas.test")
+    monkeypatch.setattr(settings, "boletas_remoto_secreto", "s3")
+
+    def post(*a, **k):
+        raise ConnectionError("caido")
+
+    monkeypatch.setattr(sb.requests, "post", post)
+    sb.emitir_boleta_si_corresponde("11111111-aaaa")  # no lanza
+
+
+def test_endpoint_para_el_otro_servidor_pide_secreto(fake, monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+    monkeypatch.setattr(settings, "cron_secret", "abc")
+    c = TestClient(main.app)
+    assert c.post("/api/boletas/emitir/11111111-aaaa").status_code == 401
+    r = c.post("/api/boletas/emitir/11111111-aaaa", headers={"Authorization": "Bearer abc"})
+    assert r.status_code == 200 and r.json()["status"] == "emitida"
