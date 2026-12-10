@@ -108,7 +108,7 @@ def fake(monkeypatch):
     db = {
         "order": {"id": "11111111-aaaa", "customer_id": "u1", "payment_status": "paid", "igv_rate": 0.18,
                   "pricing_breakdown": breakdown_encima(), "order_group_id": None},
-        "boleta": None, "sunat": [], "correos": [], "sunat_resp": {"estado": "aceptada", "codigo": 0, "descripcion": "ok", "notas": [], "cdr_b64": "Q0RS"},
+        "boleta": None, "sunat": [], "correos": [], "config": [], "sunat_resp": {"estado": "aceptada", "codigo": 0, "descripcion": "ok", "notas": [], "cdr_b64": "Q0RS"},
     }
 
     def get(url, headers=None, params=None, timeout=None):
@@ -118,7 +118,9 @@ def fake(monkeypatch):
         if table == "profiles":
             return Resp(200, [{"full_name": "Ana Rojas", "email": "ana@x.pe", "dni": "12345678"}])
         if table == "boletas":
-            return Resp(200, [])
+            return Resp(200, [db["boleta"]] if db["boleta"] and (params or {}).get("order_id") else [])
+        if table == "boletas_config":
+            return Resp(200, db["config"])
         raise AssertionError(table)
 
     def post(url, headers=None, params=None, json=None, timeout=None):
@@ -138,6 +140,8 @@ def fake(monkeypatch):
         return dict(db["sunat_resp"])
 
     import services_correo
+    from services_boletas_config import limpiar_cache
+    limpiar_cache()
     monkeypatch.setattr(sb.requests, "get", get)
     monkeypatch.setattr(sb.requests, "post", post)
     monkeypatch.setattr(sb.requests, "patch", patch)
@@ -193,3 +197,86 @@ def test_apagado_no_hace_nada(fake, monkeypatch):
     monkeypatch.setattr(settings, "boletas_activas", False)
     sb.emitir_boleta_si_corresponde("11111111-aaaa")
     assert fake["sunat"] == []
+
+
+def test_config_del_admin_manda_sobre_el_entorno(fake, monkeypatch):
+    from services_boletas_config import limpiar_cache
+    monkeypatch.setattr(settings, "sunat_usuario_sol", "BOLETAS1")
+    monkeypatch.setattr(settings, "sunat_clave_sol", "x")
+    fake["config"] = [{"id": "global", "serie": "B002", "ruc": "20601466377", "ambiente": "produccion",
+                       "activas": True, "razon_social": "ACME COURIER S.A.C.", "correo_remitente": "ACME <b@acme.pe>"}]
+    limpiar_cache()
+    fila = sb.emitir_boleta("11111111-aaaa")
+    assert fila["serie"] == "B002"
+    url, usuario, nombre, _ = fake["sunat"][0]
+    assert url == sb.sunat.URL_PRODUCCION and usuario == "20601466377BOLETAS1"
+    assert nombre == "20601466377-03-B002-7"
+
+
+def test_apagado_desde_el_admin(fake):
+    from services_boletas_config import limpiar_cache
+    fake["config"] = [{"id": "global", "activas": False}]
+    limpiar_cache()
+    assert not sb.boletas_configuradas()
+    sb.emitir_boleta_si_corresponde("11111111-aaaa")
+    assert fake["sunat"] == []
+
+
+def test_servidor_sin_permiso_no_emite_aunque_el_admin_las_prenda(fake, monkeypatch):
+    from services_boletas_config import limpiar_cache
+    monkeypatch.setattr(settings, "boletas_activas", False)
+    fake["config"] = [{"id": "global", "activas": True}]
+    limpiar_cache()
+    assert not sb.boletas_configuradas()
+
+
+def test_reenviar_a_otro_correo_no_cambia_la_boleta(fake):
+    sb.emitir_boleta("11111111-aaaa")
+    enviado = fake["boleta"]["email_sent_at"]
+    r = sb.reenviar_correo("11111111-aaaa", "contador@acme.pe")
+    assert r["enviado_a"] == "contador@acme.pe"
+    assert fake["correos"][-1][0] == "contador@acme.pe"
+    assert fake["boleta"]["email_sent_at"] == enviado
+
+
+def test_archivos_de_la_boleta(fake):
+    sb.emitir_boleta("11111111-aaaa")
+    nombre, pdf, mime = sb.archivo_de_pedido("11111111-aaaa", "pdf")
+    assert nombre.endswith(".pdf") and pdf.startswith(b"%PDF") and mime == "application/pdf"
+    nombre, cdr, _ = sb.archivo_de_pedido("11111111-aaaa", "cdr")
+    assert nombre.startswith("R-") and cdr == b"CDR"
+
+
+def test_validacion_de_config():
+    from services_boletas_config import ConfigError, validar
+    assert validar({"serie": "b003", "activas": 1, "otro": 5}) == {"serie": "B003", "activas": True}
+    for malo in ({"serie": "F001"}, {"ambiente": "real"}, {"ruc": "123"}, {"razon_social": ""}):
+        with pytest.raises(ConfigError):
+            validar(malo)
+
+
+def test_vacio_guardado_en_el_admin_no_vuelve_al_entorno(fake, monkeypatch):
+    from services_boletas_config import cargar_config, limpiar_cache
+    monkeypatch.setattr(settings, "boletas_desde", "2026-01-01")
+    fake["config"] = [{"id": "global", "nota_correo": "", "desde": None, "serie": None}]
+    limpiar_cache()
+    c = cargar_config()
+    assert c["nota_correo"] == "" and c["desde"] is None and c["serie"] == settings.boleta_serie
+
+
+def test_boleta_vieja_conserva_el_emisor_con_el_que_se_firmo(fake):
+    from services_boletas_config import limpiar_cache
+    sb.emitir_boleta("11111111-aaaa")
+    fake["config"] = [{"id": "global", "ruc": "20999999999", "razon_social": "OTRA SAC"}]
+    limpiar_cache()
+    nombre, _, _ = sb.archivo_de_pedido("11111111-aaaa", "pdf")
+    assert nombre == "20000000001-03-B001-7.pdf"
+    assert sb.emisor_de_xml(fake["boleta"]["xml_firmado"]).razon_social == "ACME PEDIDOS SAC"
+
+
+def test_servidor_apagado_no_consulta_la_config(fake, monkeypatch):
+    import services_boletas_config as cfg
+    monkeypatch.setattr(settings, "boletas_activas", False)
+    monkeypatch.setattr(cfg, "cargar_config", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no debe leer")))
+    monkeypatch.setattr(sb, "cargar_config", cfg.cargar_config)
+    assert sb.boletas_configuradas() is False
