@@ -12,14 +12,18 @@ def correo_configurado() -> bool:
     return bool(settings.smtp_host and settings.smtp_user and settings.smtp_password)
 
 
-def enviar_correo(para: str, asunto: str, texto: str, html: str, adjuntos: list[tuple[str, bytes, str]]) -> None:
+def enviar_correo(
+    para: str, asunto: str, texto: str, html: str, adjuntos: list[tuple[str, bytes, str]],
+    remitente: str | None = None, responder_a: str | None = None,
+) -> None:
     """adjuntos: [(nombre, contenido, mime)]. Lanza excepcion si no se pudo enviar."""
     msg = EmailMessage()
-    msg["From"] = settings.correo_remitente or settings.smtp_user
+    msg["From"] = remitente or settings.correo_remitente or settings.smtp_user
     msg["To"] = para
     msg["Subject"] = asunto
-    if settings.correo_responder_a:
-        msg["Reply-To"] = settings.correo_responder_a
+    responder = responder_a or settings.correo_responder_a
+    if responder:
+        msg["Reply-To"] = responder
     msg.set_content(texto)
     msg.add_alternative(html, subtype="html")
     for nombre, contenido, mime in adjuntos:

@@ -28,6 +28,7 @@ import requests
 
 import services_sunat as sunat
 from config import settings
+from services_boletas_config import cargar_config
 
 logger = logging.getLogger(__name__)
 
@@ -53,25 +54,30 @@ class BoletaError(Exception):
 
 
 def boletas_configuradas() -> bool:
+    """Prendidas en el admin, permitido en este servidor (BOLETAS_ACTIVAS) y con lo necesario."""
+    c = cargar_config()
     return bool(
-        settings.boletas_activas and settings.sunat_ruc and settings.sunat_razon_social
-        and settings.sunat_certificado_base64 and (settings.sunat_ambiente == "beta" or settings.sunat_usuario_sol)
+        settings.boletas_activas and c["activas"] and c["ruc"] and c["razon_social"]
+        and settings.sunat_certificado_base64
+        and (c["ambiente"] == "beta" or (settings.sunat_usuario_sol and settings.sunat_clave_sol))
     )
 
 
 def emisor() -> sunat.Emisor:
+    c = cargar_config()
     return sunat.Emisor(
-        ruc=settings.sunat_ruc, razon_social=settings.sunat_razon_social,
-        nombre_comercial=settings.sunat_nombre_comercial, direccion=settings.sunat_direccion,
-        ubigeo=settings.sunat_ubigeo, departamento=settings.sunat_departamento,
-        provincia=settings.sunat_provincia, distrito=settings.sunat_distrito,
+        ruc=c["ruc"], razon_social=c["razon_social"],
+        nombre_comercial=c["nombre_comercial"], direccion=c["direccion"],
+        ubigeo=c["ubigeo"], departamento=c["departamento"],
+        provincia=c["provincia"], distrito=c["distrito"],
     )
 
 
 def _credenciales_sunat() -> tuple[str, str, str]:
-    if settings.sunat_ambiente == "produccion":
-        return sunat.URL_PRODUCCION, settings.sunat_ruc + settings.sunat_usuario_sol, settings.sunat_clave_sol
-    return sunat.URL_BETA, settings.sunat_ruc + "MODDATOS", "moddatos"
+    c = cargar_config()
+    if c["ambiente"] == "produccion":
+        return sunat.URL_PRODUCCION, c["ruc"] + settings.sunat_usuario_sol, settings.sunat_clave_sol
+    return sunat.URL_BETA, c["ruc"] + "MODDATOS", "moddatos"
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +113,7 @@ def _reservar(order_id: str) -> dict[str, Any]:
     resp = requests.post(
         _rest("rpc/reservar_boleta"),
         headers=_headers(),
-        json={"p_order_id": order_id, "p_serie": settings.boleta_serie},
+        json={"p_order_id": order_id, "p_serie": cargar_config()["serie"]},
         timeout=10,
     )
     if resp.status_code >= 400:
@@ -222,14 +228,10 @@ def _firmar(boleta: dict[str, Any], lineas: list[dict[str, Any]], cliente: dict[
     }
 
 
-def _enviar_correo(boleta: dict[str, Any]) -> dict[str, Any]:
+def pdf_de_boleta(boleta: dict[str, Any]) -> tuple[str, bytes]:
+    """(nombre de archivo sin extension, PDF) de una boleta ya firmada."""
     from services_boleta_pdf import generar_pdf
-    from services_correo import correo_configurado, enviar_correo
 
-    if not boleta.get("customer_email"):
-        return {"email_error": "El pedido no tiene correo."}
-    if not correo_configurado():
-        return {"email_error": "Falta configurar el correo de salida (SMTP)."}
     em = emisor()
     serie, numero = boleta["serie"], int(boleta["numero"])
     fecha_iso = str(boleta.get("issue_date") or "")
@@ -238,30 +240,46 @@ def _enviar_correo(boleta: dict[str, Any]) -> dict[str, Any]:
         emisor={"ruc": em.ruc, "razon_social": em.razon_social, "nombre_comercial": em.nombre_comercial, "direccion": em.direccion},
         serie=serie, numero=numero, fecha=fecha,
         cliente={"tipo": boleta["customer_doc_type"], "numero": boleta["customer_doc_number"], "nombre": boleta["customer_name"]},
-        lineas=boleta["items"], gravada=boleta["total_gravada"], igv=boleta["total_igv"], total=boleta["total"],
-        letras=sunat.monto_en_letras(boleta["total"]),
-        qr=sunat.texto_qr(em.ruc, serie, numero, boleta["total_igv"], boleta["total"], fecha_iso,
+        lineas=boleta["items"], gravada=float(boleta["total_gravada"]), igv=float(boleta["total_igv"]), total=float(boleta["total"]),
+        letras=sunat.monto_en_letras(float(boleta["total"])),
+        qr=sunat.texto_qr(em.ruc, serie, numero, float(boleta["total_igv"]), float(boleta["total"]), fecha_iso,
                           boleta["customer_doc_type"], boleta["customer_doc_number"], boleta.get("hash") or ""),
         hash_=boleta.get("hash") or "",
-        observaciones="Los productos del pedido tienen su propia boleta, emitida por el local.",
+        observaciones=str(cargar_config().get("nota_correo") or ""),
     )
-    nombre = sunat.nombre_archivo(em.ruc, serie, numero)
+    return sunat.nombre_archivo(em.ruc, serie, numero), pdf
+
+
+def _enviar_correo(boleta: dict[str, Any], para: str | None = None) -> dict[str, Any]:
+    from services_correo import correo_configurado, enviar_correo
+
+    destino = (para or boleta.get("customer_email") or "").strip()
+    if not destino:
+        return {"email_error": "El pedido no tiene correo."}
+    if not correo_configurado():
+        return {"email_error": "Falta configurar el correo de salida (SMTP)."}
+    em = emisor()
+    c = cargar_config()
+    serie, numero = boleta["serie"], int(boleta["numero"])
+    total = float(boleta["total"])
+    nombre, pdf = pdf_de_boleta(boleta)
     texto = (
         f"Hola {boleta['customer_name']},\n\nGracias por tu compra en {em.nombre_comercial}. "
-        f"Te enviamos tu boleta electrónica {serie}-{numero} por S/ {boleta['total']:.2f} "
+        f"Te enviamos tu boleta electrónica {serie}-{numero} por S/ {total:.2f} "
         "(envío, tarifa de servicio y comisión de pago). La boleta de los productos la emite el local.\n\n"
         f"{em.razon_social} - RUC {em.ruc}"
     )
     html = (
         f"<p>Hola {boleta['customer_name']},</p><p>Gracias por tu compra en <b>{em.nombre_comercial}</b>. "
-        f"Adjuntamos tu boleta electrónica <b>{serie}-{numero}</b> por <b>S/ {boleta['total']:.2f}</b> "
+        f"Adjuntamos tu boleta electrónica <b>{serie}-{numero}</b> por <b>S/ {total:.2f}</b> "
         "(envío, tarifa de servicio y comisión de pago). La boleta de los productos la emite el local.</p>"
         f"<p style='color:#666;font-size:12px'>{em.razon_social} · RUC {em.ruc}</p>"
     )
     try:
         enviar_correo(
-            boleta["customer_email"], f"Tu boleta electrónica {serie}-{numero} - {em.nombre_comercial}", texto, html,
+            destino, f"Tu boleta electrónica {serie}-{numero} - {em.nombre_comercial}", texto, html,
             [(f"{nombre}.pdf", pdf, "application/pdf"), (f"{nombre}.xml", boleta["xml_firmado"].encode("utf-8"), "application/xml")],
+            remitente=c.get("correo_remitente") or None, responder_a=c.get("correo_responder_a") or None,
         )
     except Exception as exc:
         logger.error("boleta %s-%s: no se pudo enviar el correo: %s", serie, numero, exc)
@@ -304,7 +322,7 @@ def emitir_boleta(order_id: str) -> dict[str, Any] | None:
             cambios.update(_firmar(boleta, lineas, _cliente(profiles[0] if profiles else None), igv_rate))
             boleta = {**boleta, **cambios}
         url, usuario, clave = _credenciales_sunat()
-        nombre = sunat.nombre_archivo(settings.sunat_ruc, boleta["serie"], int(boleta["numero"]))
+        nombre = sunat.nombre_archivo(emisor().ruc, boleta["serie"], int(boleta["numero"]))
         try:
             r = sunat.enviar_a_sunat(url, usuario, clave, nombre, boleta["xml_firmado"].encode("utf-8"))
         except Exception as exc:
@@ -371,7 +389,7 @@ def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
         "select": "id", "payment_status": "eq.paid", "pricing_breakdown": "not.is.null",
         "order": "updated_at.desc", "limit": "200",
     }
-    desde = settings.boletas_desde.strip()
+    desde = str(cargar_config()["desde"] or "").strip()
     params["updated_at"] = f"gte.{desde}" if desde else f"gte.{(datetime.now(timezone.utc) - timedelta(days=3)).date().isoformat()}"
     pagados = [str(r["id"]) for r in _sb_get("orders", params)]
     if pagados:
@@ -407,8 +425,8 @@ def boleta_de_prueba(para: str) -> dict[str, Any]:
     Sirve para comprobar certificado, usuario y correo sin datos reales."""
     import random
 
-    if settings.sunat_ambiente != "beta":
-        raise BoletaError("La boleta de prueba solo funciona con SUNAT_AMBIENTE=beta.")
+    if cargar_config()["ambiente"] != "beta":
+        raise BoletaError("La boleta de prueba solo funciona en el ambiente de pruebas (beta) de SUNAT.")
     breakdown = {
         "total": 30 + 4 + 3.6 + 1.37 + 1.2,
         "concepts": [
@@ -418,13 +436,93 @@ def boleta_de_prueba(para: str) -> dict[str, Any]:
         ],
     }
     lineas = lineas_acme(breakdown, 0.18)
-    boleta: dict[str, Any] = {"serie": settings.boleta_serie, "numero": random.randint(900000, 999999)}
+    boleta: dict[str, Any] = {"serie": cargar_config()["serie"], "numero": random.randint(900000, 999999)}
     boleta.update(_firmar(boleta, lineas, {"tipo": "0", "numero": "-", "nombre": "CLIENTE DE PRUEBA", "email": para}, 0.18))
     url, usuario, clave = _credenciales_sunat()
     r = sunat.enviar_a_sunat(url, usuario, clave,
-                             sunat.nombre_archivo(settings.sunat_ruc, boleta["serie"], int(boleta["numero"])),
+                             sunat.nombre_archivo(emisor().ruc, boleta["serie"], int(boleta["numero"])),
                              boleta["xml_firmado"].encode("utf-8"))
     resultado = {"serie": boleta["serie"], "numero": boleta["numero"], "sunat": r["estado"], "sunat_descripcion": r["descripcion"]}
     if r["estado"] in ("aceptada", "observada"):
         resultado.update(_enviar_correo(boleta))
     return resultado
+
+
+# ---------------------------------------------------------------------------
+# Admin
+# ---------------------------------------------------------------------------
+
+COLUMNAS_LISTA = (
+    "id,order_id,serie,numero,status,issue_date,total,total_gravada,total_igv,customer_name,"
+    "customer_doc_type,customer_doc_number,customer_email,sunat_code,sunat_description,error,"
+    "attempts,email_sent_at,email_error,emitted_at,created_at,items"
+)
+
+
+def listar_boletas(estado: str | None = None, buscar: str | None = None, limite: int = 50, desde_fila: int = 0) -> dict[str, Any]:
+    params = {"select": COLUMNAS_LISTA, "order": "created_at.desc", "limit": str(max(1, min(limite, 200))),
+              "offset": str(max(0, desde_fila))}
+    if estado:
+        params["status"] = f"eq.{estado}"
+    q = (buscar or "").strip()
+    if q:
+        m = re.fullmatch(r"(B[A-Z0-9]{3})-?0*(\d+)", q.upper())
+        if m:
+            params["serie"] = f"eq.{m.group(1)}"
+            params["numero"] = f"eq.{int(m.group(2))}"
+        elif re.fullmatch(r"[0-9a-fA-F-]{36}", q):
+            params["order_id"] = f"eq.{q}"
+        else:
+            seguro = re.sub(r"[^\w@.\- ]", "", q)[:60]
+            params["or"] = f"(customer_name.ilike.*{seguro}*,customer_email.ilike.*{seguro}*,customer_doc_number.ilike.*{seguro}*)"
+    filas = _sb_get("boletas", params)
+    resumen: dict[str, int] = {}
+    for est in ("emitida", "pendiente", "error", "rechazada", "anulada"):
+        resp = requests.get(_rest("boletas"), headers=_headers("count=exact"),
+                            params={"select": "id", "status": f"eq.{est}", "limit": "1"}, timeout=10)
+        rango = resp.headers.get("Content-Range", "") if resp.status_code < 400 else ""
+        resumen[est] = int(rango.split("/")[-1]) if "/" in rango and rango.split("/")[-1].isdigit() else 0
+    sin_correo = requests.get(_rest("boletas"), headers=_headers("count=exact"),
+                              params={"select": "id", "status": "eq.emitida", "email_sent_at": "is.null", "limit": "1"}, timeout=10)
+    rango = sin_correo.headers.get("Content-Range", "") if sin_correo.status_code < 400 else ""
+    resumen["sin_correo"] = int(rango.split("/")[-1]) if "/" in rango and rango.split("/")[-1].isdigit() else 0
+    return {"items": filas, "resumen": resumen}
+
+
+def _boleta_de_pedido(order_id: str) -> dict[str, Any]:
+    filas = _sb_get("boletas", {"select": "*", "order_id": f"eq.{order_id}", "limit": "1"})
+    if not filas:
+        raise BoletaError("Este pedido no tiene boleta.")
+    return filas[0]
+
+
+def reenviar_correo(order_id: str, para: str | None = None) -> dict[str, Any]:
+    """Vuelve a mandar la boleta (al comprador, o a otro correo si se indica)."""
+    boleta = _boleta_de_pedido(order_id)
+    if boleta.get("status") != "emitida":
+        raise BoletaError("Solo se puede reenviar una boleta aceptada por SUNAT.")
+    para = (para or "").strip() or None
+    if para and "@" not in para:
+        raise BoletaError("El correo no es valido.")
+    resultado = _enviar_correo(boleta, para)
+    if not para or para.lower() == str(boleta.get("customer_email") or "").lower():
+        _sb_patch("boletas", {"id": f"eq.{boleta['id']}"}, {**resultado, "updated_at": datetime.now(timezone.utc).isoformat()})
+    if resultado.get("email_error"):
+        raise BoletaError(f"No se pudo enviar: {resultado['email_error']}")
+    return {"enviado_a": para or boleta.get("customer_email"), **resultado}
+
+
+def archivo_de_pedido(order_id: str, tipo: str) -> tuple[str, bytes, str]:
+    """(nombre, contenido, mime) del PDF, XML o CDR de la boleta del pedido."""
+    boleta = _boleta_de_pedido(order_id)
+    if not boleta.get("xml_firmado"):
+        raise BoletaError("La boleta todavia no se armo.")
+    nombre = sunat.nombre_archivo(emisor().ruc, boleta["serie"], int(boleta["numero"]))
+    if tipo == "xml":
+        return f"{nombre}.xml", boleta["xml_firmado"].encode("utf-8"), "application/xml"
+    if tipo == "cdr":
+        if not boleta.get("cdr_b64"):
+            raise BoletaError("SUNAT todavia no devolvio la constancia (CDR).")
+        return f"R-{nombre}.zip", base64.b64decode(boleta["cdr_b64"]), "application/zip"
+    nombre, pdf = pdf_de_boleta(boleta)
+    return f"{nombre}.pdf", pdf, "application/pdf"

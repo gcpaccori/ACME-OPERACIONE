@@ -5,11 +5,16 @@ import hmac
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Response
+from pydantic import BaseModel, Field
 
 from config import settings
 from routes_admin_pricing import _verificar_admin
-from services_boletas import BoletaError, boleta_de_prueba, boletas_configuradas, emitir_boleta, emitir_pendientes
+from services_boletas import (
+    BoletaError, archivo_de_pedido, boleta_de_prueba, boletas_configuradas, emitir_boleta, emitir_pendientes,
+    listar_boletas, reenviar_correo,
+)
+from services_boletas_config import CAMPOS, ConfigError, cargar_config, estado_secretos, guardar_config
 
 router = APIRouter(tags=["boletas"])
 logger = logging.getLogger(__name__)
@@ -58,3 +63,92 @@ def admin_emitir_boleta(order_id: str, authorization: Optional[str] = Header(def
     if not fila:
         raise HTTPException(status_code=400, detail="Este pedido no lleva boleta de ACME (no esta pagado o no tiene cobros de ACME).")
     return {k: fila.get(k) for k in ("serie", "numero", "status", "total", "sunat_code", "sunat_description", "error", "customer_email", "email_sent_at", "email_error")}
+
+
+# ---------------------------------------------------------------------------
+# Seccion "Boletas" del admin
+# ---------------------------------------------------------------------------
+
+class GuardarConfigBoletas(BaseModel):
+    config: dict
+
+
+class Reenviar(BaseModel):
+    para: Optional[str] = Field(default=None, max_length=200)
+
+
+class Prueba(BaseModel):
+    para: str = Field(..., max_length=200)
+
+
+def _config_publica() -> dict:
+    c = cargar_config(forzar=True)
+    return {
+        "config": {k: c.get(k) for k in CAMPOS},
+        "guardada": c.get("_guardada", False),
+        "updated_at": c.get("_updated_at"),
+        "updated_by": c.get("_updated_by"),
+        "secretos": estado_secretos(),
+        "funcionando": boletas_configuradas(),
+    }
+
+
+@router.get("/api/admin/boletas/config")
+def admin_config_boletas(authorization: Optional[str] = Header(default=None)):
+    _verificar_admin(authorization)
+    return _config_publica()
+
+
+@router.put("/api/admin/boletas/config")
+def admin_guardar_config_boletas(body: GuardarConfigBoletas, authorization: Optional[str] = Header(default=None)):
+    user_id = _verificar_admin(authorization)
+    try:
+        guardar_config(body.config, user_id)
+    except ConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    logger.info("boletas_config_guardada por=%s campos=%s", user_id, sorted(body.config.keys()))
+    return _config_publica()
+
+
+@router.get("/api/admin/boletas")
+def admin_listar_boletas(
+    estado: Optional[str] = None, buscar: Optional[str] = None, limite: int = 50, offset: int = 0,
+    authorization: Optional[str] = Header(default=None),
+):
+    _verificar_admin(authorization)
+    if estado and estado not in ("emitida", "pendiente", "error", "rechazada", "anulada"):
+        raise HTTPException(status_code=400, detail="Estado no valido.")
+    try:
+        return listar_boletas(estado, buscar, limite, offset)
+    except BoletaError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/api/admin/boletas/prueba")
+def admin_boleta_prueba(body: Prueba, authorization: Optional[str] = Header(default=None)):
+    _verificar_admin(authorization)
+    try:
+        return boleta_de_prueba(body.para.strip())
+    except BoletaError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/admin/boletas/{order_id}/reenviar")
+def admin_reenviar_boleta(order_id: str, body: Reenviar, authorization: Optional[str] = Header(default=None)):
+    _verificar_admin(authorization)
+    try:
+        return reenviar_correo(order_id, body.para)
+    except BoletaError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/api/admin/boletas/{order_id}/archivo/{tipo}")
+def admin_archivo_boleta(order_id: str, tipo: str, authorization: Optional[str] = Header(default=None)):
+    _verificar_admin(authorization)
+    if tipo not in ("pdf", "xml", "cdr"):
+        raise HTTPException(status_code=400, detail="Tipo no valido: pdf, xml o cdr.")
+    try:
+        nombre, contenido, mime = archivo_de_pedido(order_id, tipo)
+    except BoletaError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return Response(content=contenido, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{nombre}"'})
