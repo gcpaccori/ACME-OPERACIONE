@@ -339,5 +339,6 @@ def test_pasarela_yape_directo_e_izipay(fake):
     fake["transacciones"] = []
     assert sb.pasarela_del_pedido("11111111-aaaa") == ("Yape directo (al número de ACME)", "ses_1")
     fake["pagos"] = [{"id": "p3", "provider": "izipay", "status": "paid", "external_reference": "ord_9"}]
-    fake["transacciones"] = [{"provider_transaction_id": "uuid-izi", "response_json": None}]
+    fake["transacciones"] = [{"provider_transaction_id": "ref-devolucion", "response_json": None, "transaction_type": "refund"},
+                             {"provider_transaction_id": "uuid-izi", "response_json": None, "transaction_type": "charge"}]
     assert sb.pasarela_del_pedido("11111111-aaaa") == ("Izipay", "uuid-izi")

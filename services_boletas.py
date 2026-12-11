@@ -321,8 +321,10 @@ def pasarela_del_pedido(order_id: str) -> tuple[str | None, str | None]:
 
         referencia = None
         if pago.get("id"):
-            txs = _sb_get("payment_transactions", {"select": "provider_transaction_id,response_json",
+            txs = _sb_get("payment_transactions", {"select": "provider_transaction_id,response_json,transaction_type",
                                                    "payment_id": f"eq.{pago['id']}", "order": "created_at.desc"})
+            # Una devolucion se guarda en el mismo pago: su id no es la referencia del cobro.
+            txs = [t for t in txs if str(t.get("transaction_type") or "").lower() not in ("refund", "devolucion")]
             for tx in txs:
                 ref = (tx.get("response_json") or {}).get("reference_code") if isinstance(tx.get("response_json"), dict) else None
                 if ref:
