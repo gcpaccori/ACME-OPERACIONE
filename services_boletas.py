@@ -187,7 +187,7 @@ def _cliente(profile: dict[str, Any] | None) -> dict[str, str]:
 
 def _pedido_con_desglose(order_id: str) -> dict[str, Any] | None:
     """El pedido que lleva el cobro. En uno de varios locales, el principal."""
-    cols = "id,customer_id,payment_status,total,igv_rate,pricing_breakdown,order_group_id,updated_at"
+    cols = "id,customer_id,payment_status,status,total,igv_rate,pricing_breakdown,order_group_id,updated_at"
     rows = _sb_get("orders", {"select": cols, "id": f"eq.{order_id}", "limit": "1"})
     if not rows:
         return None
@@ -202,6 +202,40 @@ def _pedido_con_desglose(order_id: str) -> dict[str, Any] | None:
         if anchor:
             order = anchor[0]
     return order
+
+
+ENTREGADO = "delivered"
+# Estados en los que el pedido ya no avanza mas.
+ESTADOS_FINALES = {"delivered", "cancelled", "failed", "rejected"}
+
+
+def pedido_entregado(order: dict[str, Any]) -> bool:
+    """Fin del flujo: el pedido se entrego. En uno de varios locales, cuando ya no
+    queda ninguno en camino y al menos uno se entrego."""
+    if not order.get("order_group_id"):
+        return str(order.get("status") or "") == ENTREGADO
+    grupo = _sb_get("orders", {"select": "status", "order_group_id": f"eq.{order['order_group_id']}"})
+    estados = [str(r.get("status") or "") for r in grupo] or [str(order.get("status") or "")]
+    return ENTREGADO in estados and all(e in ESTADOS_FINALES for e in estados)
+
+
+PASARELAS = {"izipay": "Izipay", "izipay_sdk": "Izipay", "culqi": "Culqi", "yape_propio": "Yape", "yape": "Yape"}
+
+
+def pasarela_del_pedido(order_id: str) -> str | None:
+    """Con que pasarela se pago (Izipay, Culqi o Yape), segun la tabla payments."""
+    try:
+        filas = _sb_get("payments", {"select": "provider,status", "order_id": f"eq.{order_id}",
+                                     "order": "updated_at.desc", "limit": "10"})
+    except Exception as exc:
+        logger.warning("boleta: no se pudo leer la pasarela de %s: %s", order_id, exc)
+        return None
+    pagadas = [f for f in filas if str(f.get("status") or "") in ("paid", "captured", "succeeded", "approved")]
+    for f in pagadas or filas:
+        nombre = str(f.get("provider") or "").lower()
+        if nombre:
+            return PASARELAS.get(nombre, nombre.replace("_", " ").title())
+    return None
 
 
 def _firmar(boleta: dict[str, Any], lineas: list[dict[str, Any]], cliente: dict[str, str], igv_rate: float) -> dict[str, Any]:
@@ -297,16 +331,18 @@ def _enviar_correo(boleta: dict[str, Any], para: str | None = None) -> dict[str,
     serie, numero = boleta["serie"], int(boleta["numero"])
     total = float(boleta["total"])
     nombre, pdf = pdf_de_boleta(boleta)
+    pasarela = pasarela_del_pedido(str(boleta.get("order_id") or "")) if boleta.get("order_id") else None
+    pago = f" Pagaste con {pasarela}." if pasarela else ""
     texto = (
         f"Hola {boleta['customer_name']},\n\nGracias por tu compra en {em.nombre_comercial}. "
         f"Te enviamos tu boleta electrónica {serie}-{numero} por S/ {total:.2f} "
-        "(envío, tarifa de servicio y comisión de pago). La boleta de los productos la emite el local.\n\n"
+        f"(envío, tarifa de servicio y comisión de pago).{pago} La boleta de los productos la emite el local.\n\n"
         f"{em.razon_social} - RUC {em.ruc}"
     )
     html = (
         f"<p>Hola {boleta['customer_name']},</p><p>Gracias por tu compra en <b>{em.nombre_comercial}</b>. "
         f"Adjuntamos tu boleta electrónica <b>{serie}-{numero}</b> por <b>S/ {total:.2f}</b> "
-        "(envío, tarifa de servicio y comisión de pago). La boleta de los productos la emite el local.</p>"
+        f"(envío, tarifa de servicio y comisión de pago).{pago} La boleta de los productos la emite el local.</p>"
         f"<p style='color:#666;font-size:12px'>{em.razon_social} · RUC {em.ruc}</p>"
     )
     try:
@@ -321,14 +357,20 @@ def _enviar_correo(boleta: dict[str, Any], para: str | None = None) -> dict[str,
     return {"email_sent_at": datetime.now(timezone.utc).isoformat(), "email_error": None}
 
 
-def emitir_boleta(order_id: str) -> dict[str, Any] | None:
-    """Emite (o reintenta) la boleta del pedido. Devuelve la fila de boletas, o None si no corresponde."""
+def emitir_boleta(order_id: str, sin_esperar_entrega: bool = False) -> dict[str, Any] | None:
+    """Emite (o reintenta) la boleta del pedido. Devuelve la fila de boletas, o None si no corresponde.
+
+    Con momento "entrega" (por defecto) solo sale cuando el pedido ya se entrego;
+    `sin_esperar_entrega` lo salta (el admin la emite a mano)."""
     order = _pedido_con_desglose(order_id)
     if not order:
         logger.warning("boleta: pedido %s no existe", order_id)
         return None
     if str(order.get("payment_status") or "") != "paid":
         logger.info("boleta: pedido %s no esta pagado, no se emite", order_id)
+        return None
+    if not sin_esperar_entrega and cargar_config().get("momento") != "pago" and not pedido_entregado(order):
+        logger.info("boleta: pedido %s todavia no se entrega, la boleta sale al entregarlo", order_id)
         return None
     breakdown = order.get("pricing_breakdown") or {}
     if not breakdown.get("concepts"):
@@ -416,7 +458,8 @@ def pedir_al_servidor_de_boletas(ruta: str, timeout: float = 25) -> dict[str, An
 
 
 def emitir_boleta_si_corresponde(order_id: str) -> None:
-    """Para llamar cuando se confirma un pago. Nunca rompe el flujo del pago."""
+    """Para llamar cuando se confirma un pago o se entrega el pedido. Nunca rompe ese flujo:
+    si todavia no corresponde (p. ej. falta entregar), no hace nada."""
     if settings.boletas_activas and emite_en_otro_servidor():
         try:
             pedir_al_servidor_de_boletas(f"/api/boletas/emitir/{order_id}")
@@ -429,6 +472,12 @@ def emitir_boleta_si_corresponde(order_id: str) -> None:
         emitir_boleta(order_id)
     except Exception as exc:  # el cron diario la reintenta
         logger.error("boleta: no se pudo emitir para %s: %s", order_id, exc, exc_info=True)
+
+
+def ya_tiene_boleta(order_id: str) -> bool:
+    order = _pedido_con_desglose(order_id)
+    oid = str(order["id"]) if order else order_id
+    return bool(_sb_get("boletas", {"select": "id", "order_id": f"eq.{oid}", "limit": "1"}))
 
 
 def emitir_pendientes(limite: int = 40) -> dict[str, Any]:

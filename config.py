@@ -161,6 +161,8 @@ class Settings(BaseSettings):
     boleta_serie: str = os.getenv("BOLETA_SERIE", "B001")
     # Solo pedidos pagados desde esta fecha (AAAA-MM-DD) entran al reintento diario.
     boletas_desde: str = os.getenv("BOLETAS_DESDE", "")
+    # "entrega": la boleta sale cuando el pedido se entrega (fin del flujo). "pago": al confirmarse el pago.
+    boletas_momento: str = os.getenv("BOLETAS_MOMENTO", "entrega").strip().lower()
     # Correo de salida (SMTP): Gmail con contrasena de aplicacion, Resend, Zoho...
     smtp_host: str = os.getenv("SMTP_HOST", "")
     smtp_port: int = int(os.getenv("SMTP_PORT", "465"))
