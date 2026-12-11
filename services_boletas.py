@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import logging
 import re
+from html import escape as html_escape
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -219,25 +220,6 @@ def pedido_entregado(order: dict[str, Any]) -> bool:
     return ENTREGADO in estados and all(e in ESTADOS_FINALES for e in estados)
 
 
-PASARELAS = {"izipay": "Izipay", "izipay_sdk": "Izipay", "culqi": "Culqi", "yape_propio": "Yape", "yape": "Yape"}
-
-
-def pasarela_del_pedido(order_id: str) -> str | None:
-    """Con que pasarela se pago (Izipay, Culqi o Yape), segun la tabla payments."""
-    try:
-        filas = _sb_get("payments", {"select": "provider,status", "order_id": f"eq.{order_id}",
-                                     "order": "updated_at.desc", "limit": "10"})
-    except Exception as exc:
-        logger.warning("boleta: no se pudo leer la pasarela de %s: %s", order_id, exc)
-        return None
-    pagadas = [f for f in filas if str(f.get("status") or "") in ("paid", "captured", "succeeded", "approved")]
-    for f in pagadas or filas:
-        nombre = str(f.get("provider") or "").lower()
-        if nombre:
-            return PASARELAS.get(nombre, nombre.replace("_", " ").title())
-    return None
-
-
 def _firmar(boleta: dict[str, Any], lineas: list[dict[str, Any]], cliente: dict[str, str], igv_rate: float) -> dict[str, Any]:
     """Arma y firma el XML (solo la primera vez; los reintentos mandan el mismo)."""
     ahora = datetime.now(LIMA_TZ)
@@ -318,6 +300,61 @@ def pdf_de_boleta(boleta: dict[str, Any]) -> tuple[str, bytes]:
     return sunat.nombre_archivo(em.ruc, serie, numero), pdf
 
 
+_PASARELAS = {
+    "yape_directo": "Yape directo (al número de ACME)",
+    "izipay": "Izipay",
+    "culqi_yape": "Yape por Culqi",
+    "culqi_card": "Tarjeta por Culqi",
+}
+
+
+def pasarela_del_pedido(order_id: str) -> tuple[str | None, str | None]:
+    """(pasarela en palabras simples, codigo de referencia) del pago del pedido.
+
+    Un Yape puede entrar por Culqi (cae en la cuenta de Culqi) o directo al
+    numero de ACME; el correo lo dice para que el pago se busque donde es.
+    Si algo falla devuelve (None, None) y el correo sale igual.
+    """
+    try:
+        orders = _sb_get("orders", {"select": "pricing_breakdown,payment_processing_provider",
+                                    "id": f"eq.{order_id}", "limit": "1"})
+        order = orders[0] if orders else {}
+        key = str(((order.get("pricing_breakdown") or {}).get("gateway") or {}).get("key") or "")
+        pagos = _sb_get("payments", {"select": "id,provider,status,external_reference",
+                                     "order_id": f"eq.{order_id}", "order": "requested_at.desc"})
+        pago = next((p for p in pagos if p.get("status") in ("paid", "captured", "succeeded", "approved")),
+                    pagos[0] if pagos else {})
+        provider = str(pago.get("provider") or order.get("payment_processing_provider") or "").lower()
+
+        if provider == "yape_propio":
+            nombre = _PASARELAS["yape_directo"]
+        elif provider in ("izipay", "izipay_sdk"):
+            nombre = "Izipay"
+        elif provider == "culqi":
+            nombre = _PASARELAS.get(key, "Culqi") if key.startswith("culqi") else "Culqi"
+        else:
+            nombre = _PASARELAS.get(key) or (provider or None)
+
+        referencia = None
+        if pago.get("id"):
+            txs = _sb_get("payment_transactions", {"select": "provider_transaction_id,response_json,transaction_type",
+                                                   "payment_id": f"eq.{pago['id']}", "order": "created_at.desc"})
+            # Una devolucion se guarda en el mismo pago: su id no es la referencia del cobro.
+            txs = [t for t in txs if str(t.get("transaction_type") or "").lower() not in ("refund", "devolucion")]
+            for tx in txs:
+                ref = (tx.get("response_json") or {}).get("reference_code") if isinstance(tx.get("response_json"), dict) else None
+                if ref:
+                    referencia = str(ref)
+                    break
+            if not referencia:
+                referencia = next((str(t["provider_transaction_id"]) for t in txs if t.get("provider_transaction_id")), None)
+        referencia = referencia or (str(pago.get("external_reference")) if pago.get("external_reference") else None)
+        return nombre, referencia
+    except Exception as exc:
+        logger.warning("boleta: no se pudo leer la pasarela del pedido %s: %s", order_id, exc)
+        return None, None
+
+
 def _enviar_correo(boleta: dict[str, Any], para: str | None = None) -> dict[str, Any]:
     from services_correo import correo_configurado, enviar_correo
 
@@ -336,18 +373,25 @@ def _enviar_correo(boleta: dict[str, Any], para: str | None = None) -> dict[str,
     serie, numero = boleta["serie"], int(boleta["numero"])
     total = float(boleta["total"])
     nombre, pdf = pdf_de_boleta(boleta)
-    pasarela = pasarela_del_pedido(str(boleta.get("order_id") or "")) if boleta.get("order_id") else None
-    pago = f" Pagaste con {pasarela}." if pasarela else ""
+    pasarela, referencia = pasarela_del_pedido(str(boleta.get("order_id") or ""))
+    pago_txt = pago_html = ""
+    if pasarela:
+        ref_txt = f" (referencia {referencia})" if referencia else ""
+        pago_txt = f"Pagaste con {pasarela}{ref_txt}.\n\n"
+        ref_html = f" (referencia <code>{html_escape(referencia)}</code>)" if referencia else ""
+        pago_html = f"<p>Pagaste con <b>{html_escape(pasarela)}</b>{ref_html}.</p>"
     texto = (
         f"Hola {boleta['customer_name']},\n\nGracias por tu compra en {em.nombre_comercial}. "
         f"Te enviamos tu boleta electrónica {serie}-{numero} por S/ {total:.2f} "
-        f"(envío, tarifa de servicio y comisión de pago).{pago} La boleta de los productos la emite el local.\n\n"
+        "(envío, tarifa de servicio y comisión de pago). La boleta de los productos la emite el local.\n\n"
+        f"{pago_txt}"
         f"{em.razon_social} - RUC {em.ruc}"
     )
     html = (
         f"<p>Hola {boleta['customer_name']},</p><p>Gracias por tu compra en <b>{em.nombre_comercial}</b>. "
         f"Adjuntamos tu boleta electrónica <b>{serie}-{numero}</b> por <b>S/ {total:.2f}</b> "
-        f"(envío, tarifa de servicio y comisión de pago).{pago} La boleta de los productos la emite el local.</p>"
+        "(envío, tarifa de servicio y comisión de pago). La boleta de los productos la emite el local.</p>"
+        f"{pago_html}"
         f"<p style='color:#666;font-size:12px'>{em.razon_social} · RUC {em.ruc}</p>"
     )
     try:

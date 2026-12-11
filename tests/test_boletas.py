@@ -108,7 +108,9 @@ def fake(monkeypatch):
     db = {
         "order": {"id": "11111111-aaaa", "customer_id": "u1", "payment_status": "paid", "igv_rate": 0.18,
                   "pricing_breakdown": breakdown_encima(), "order_group_id": None, "status": "delivered"},
-        "grupo": None, "payments": [{"provider": "izipay_sdk", "status": "paid"}],
+        "grupo": None,
+        "payments": [{"id": "p1", "provider": "culqi", "status": "paid", "external_reference": "chr_live_x"}],
+        "transacciones": [{"provider_transaction_id": "chr_live_x", "response_json": {"reference_code": "000584526530"}}],
         "boleta": None, "sunat": [], "correos": [], "config": [], "sunat_resp": {"estado": "aceptada", "codigo": 0, "descripcion": "ok", "notas": [], "cdr_b64": "Q0RS"},
     }
 
@@ -126,6 +128,8 @@ def fake(monkeypatch):
             return Resp(200, [db["boleta"]] if db["boleta"] and (params or {}).get("order_id") else [])
         if table == "boletas_config":
             return Resp(200, db["config"])
+        if table == "payment_transactions":
+            return Resp(200, db["transacciones"])
         raise AssertionError(table)
 
     def post(url, headers=None, params=None, json=None, timeout=None):
@@ -133,7 +137,7 @@ def fake(monkeypatch):
         if db["order"]["payment_status"] != "paid":
             return Resp(400, {"message": "no esta pagado"})
         if not db["boleta"]:
-            db["boleta"] = {"id": "b1", "serie": json["p_serie"], "numero": 7, "status": "pendiente", "attempts": 0}
+            db["boleta"] = {"id": "b1", "order_id": json["p_order_id"], "serie": json["p_serie"], "numero": 7, "status": "pendiente", "attempts": 0}
         return Resp(200, dict(db["boleta"]))
 
     def patch(url, headers=None, params=None, json=None, timeout=None):
@@ -325,6 +329,24 @@ def test_endpoint_para_el_otro_servidor_pide_secreto(fake, monkeypatch):
     assert r.status_code == 200 and r.json()["status"] == "emitida"
 
 
+def test_correo_dice_por_que_pasarela_pago(fake):
+    fake["order"]["pricing_breakdown"] = {**breakdown_encima(), "gateway": {"key": "culqi_yape", "provider": "culqi"}}
+    sb.emitir_boleta("11111111-aaaa")
+    _, _, texto, html, _ = fake["correos"][0]
+    assert "Pagaste con Yape por Culqi (referencia 000584526530)" in texto
+    assert "<b>Yape por Culqi</b>" in html
+
+
+def test_pasarela_yape_directo_e_izipay(fake):
+    fake["payments"] = [{"id": "p2", "provider": "yape_propio", "status": "paid", "external_reference": "ses_1"}]
+    fake["transacciones"] = []
+    assert sb.pasarela_del_pedido("11111111-aaaa") == ("Yape directo (al número de ACME)", "ses_1")
+    fake["payments"] = [{"id": "p3", "provider": "izipay", "status": "paid", "external_reference": "ord_9"}]
+    fake["transacciones"] = [{"provider_transaction_id": "ref-devolucion", "response_json": None, "transaction_type": "refund"},
+                             {"provider_transaction_id": "uuid-izi", "response_json": None, "transaction_type": "charge"}]
+    assert sb.pasarela_del_pedido("11111111-aaaa") == ("Izipay", "uuid-izi")
+
+
 # --- La boleta sale al final del flujo (pedido entregado) ---
 
 def test_no_sale_hasta_entregar(fake):
@@ -362,7 +384,8 @@ def test_correo_dice_la_pasarela(fake):
     fake["boleta"]["email_sent_at"] = None
     assert sb._enviar_correo(fake["boleta"])["email_sent_at"]
     _, _, texto, html, _ = fake["correos"][-1]
-    assert "Pagaste con Yape." in texto and "Pagaste con Yape." in html
+    assert "Pagaste con Yape directo (al número de ACME)." in texto
+    assert "Pagaste con <b>Yape directo (al número de ACME)</b>." in html
 
 
 def test_aviso_de_entrega_emite_una_vez(fake):
