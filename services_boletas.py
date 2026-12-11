@@ -188,7 +188,7 @@ def _cliente(profile: dict[str, Any] | None) -> dict[str, str]:
 
 def _pedido_con_desglose(order_id: str) -> dict[str, Any] | None:
     """El pedido que lleva el cobro. En uno de varios locales, el principal."""
-    cols = "id,customer_id,payment_status,total,igv_rate,pricing_breakdown,order_group_id,updated_at"
+    cols = "id,customer_id,payment_status,status,total,igv_rate,pricing_breakdown,order_group_id,updated_at"
     rows = _sb_get("orders", {"select": cols, "id": f"eq.{order_id}", "limit": "1"})
     if not rows:
         return None
@@ -203,6 +203,21 @@ def _pedido_con_desglose(order_id: str) -> dict[str, Any] | None:
         if anchor:
             order = anchor[0]
     return order
+
+
+ENTREGADO = "delivered"
+# Estados en los que el pedido ya no avanza mas.
+ESTADOS_FINALES = {"delivered", "cancelled", "failed", "rejected"}
+
+
+def pedido_entregado(order: dict[str, Any]) -> bool:
+    """Fin del flujo: el pedido se entrego. En uno de varios locales, cuando ya no
+    queda ninguno en camino y al menos uno se entrego."""
+    if not order.get("order_group_id"):
+        return str(order.get("status") or "") == ENTREGADO
+    grupo = _sb_get("orders", {"select": "status", "order_group_id": f"eq.{order['order_group_id']}"})
+    estados = [str(r.get("status") or "") for r in grupo] or [str(order.get("status") or "")]
+    return ENTREGADO in estados and all(e in ESTADOS_FINALES for e in estados)
 
 
 def _firmar(boleta: dict[str, Any], lineas: list[dict[str, Any]], cliente: dict[str, str], igv_rate: float) -> dict[str, Any]:
@@ -307,7 +322,8 @@ def pasarela_del_pedido(order_id: str) -> tuple[str | None, str | None]:
         key = str(((order.get("pricing_breakdown") or {}).get("gateway") or {}).get("key") or "")
         pagos = _sb_get("payments", {"select": "id,provider,status,external_reference",
                                      "order_id": f"eq.{order_id}", "order": "requested_at.desc"})
-        pago = next((p for p in pagos if p.get("status") == "paid"), pagos[0] if pagos else {})
+        pago = next((p for p in pagos if p.get("status") in ("paid", "captured", "succeeded", "approved")),
+                    pagos[0] if pagos else {})
         provider = str(pago.get("provider") or order.get("payment_processing_provider") or "").lower()
 
         if provider == "yape_propio":
@@ -385,14 +401,20 @@ def _enviar_correo(boleta: dict[str, Any], para: str | None = None) -> dict[str,
     return {"email_sent_at": datetime.now(timezone.utc).isoformat(), "email_error": None}
 
 
-def emitir_boleta(order_id: str) -> dict[str, Any] | None:
-    """Emite (o reintenta) la boleta del pedido. Devuelve la fila de boletas, o None si no corresponde."""
+def emitir_boleta(order_id: str, sin_esperar_entrega: bool = False) -> dict[str, Any] | None:
+    """Emite (o reintenta) la boleta del pedido. Devuelve la fila de boletas, o None si no corresponde.
+
+    Con momento "entrega" (por defecto) solo sale cuando el pedido ya se entrego;
+    `sin_esperar_entrega` lo salta (el admin la emite a mano)."""
     order = _pedido_con_desglose(order_id)
     if not order:
         logger.warning("boleta: pedido %s no existe", order_id)
         return None
     if str(order.get("payment_status") or "") != "paid":
         logger.info("boleta: pedido %s no esta pagado, no se emite", order_id)
+        return None
+    if not sin_esperar_entrega and cargar_config().get("momento") != "pago" and not pedido_entregado(order):
+        logger.info("boleta: pedido %s todavia no se entrega, la boleta sale al entregarlo", order_id)
         return None
     breakdown = order.get("pricing_breakdown") or {}
     if not breakdown.get("concepts"):
@@ -480,7 +502,8 @@ def pedir_al_servidor_de_boletas(ruta: str, timeout: float = 25) -> dict[str, An
 
 
 def emitir_boleta_si_corresponde(order_id: str) -> None:
-    """Para llamar cuando se confirma un pago. Nunca rompe el flujo del pago."""
+    """Para llamar cuando se confirma un pago o se entrega el pedido. Nunca rompe ese flujo:
+    si todavia no corresponde (p. ej. falta entregar), no hace nada."""
     if settings.boletas_activas and emite_en_otro_servidor():
         try:
             pedir_al_servidor_de_boletas(f"/api/boletas/emitir/{order_id}")
@@ -493,6 +516,12 @@ def emitir_boleta_si_corresponde(order_id: str) -> None:
         emitir_boleta(order_id)
     except Exception as exc:  # el cron diario la reintenta
         logger.error("boleta: no se pudo emitir para %s: %s", order_id, exc, exc_info=True)
+
+
+def ya_tiene_boleta(order_id: str) -> bool:
+    order = _pedido_con_desglose(order_id)
+    oid = str(order["id"]) if order else order_id
+    return bool(_sb_get("boletas", {"select": "id", "order_id": f"eq.{oid}", "limit": "1"}))
 
 
 def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
@@ -518,6 +547,10 @@ def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
         "select": "id", "payment_status": "eq.paid", "pricing_breakdown": "not.is.null",
         "order": "updated_at.desc", "limit": "200",
     }
+    if cargar_config().get("momento") != "pago":
+        # Solo los ya entregados (o de varios locales, que se revisan por grupo):
+        # los que siguen en camino o se cancelaron no deben ocupar la tanda.
+        params["or"] = "(status.eq.delivered,order_group_id.not.is.null)"
     desde = str(cargar_config()["desde"] or "").strip()
     params["updated_at"] = f"gte.{desde}" if desde else f"gte.{(datetime.now(timezone.utc) - timedelta(days=3)).date().isoformat()}"
     pagados = [str(r["id"]) for r in _sb_get("orders", params)]
@@ -528,8 +561,9 @@ def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
         ids += [oid for oid in pagados if oid not in con_boleta]
 
     vistos: set[str] = set()
+    intentados = 0
     for oid in ids:
-        if oid in vistos or len(vistos) >= limite:
+        if oid in vistos or intentados >= limite:
             continue
         vistos.add(oid)
         resultado["revisados"] += 1
@@ -540,8 +574,10 @@ def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
             resultado["con_error"] += 1
             continue
         if not fila:
-            resultado["omitidos"] += 1
-        elif fila.get("status") == "emitida":
+            resultado["omitidos"] += 1  # no cuenta para la tanda: todavia no corresponde
+            continue
+        intentados += 1
+        if fila.get("status") == "emitida":
             resultado["emitidas"] += 1
         else:
             resultado["con_error"] += 1
