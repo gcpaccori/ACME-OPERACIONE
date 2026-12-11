@@ -7,9 +7,16 @@ from fastapi import APIRouter, Header, HTTPException
 from models import CourierCreateOrderRequest, CourierCreateOrderResponse
 from services_courier_orders import SupabaseOrderError, SupabaseOrderService
 from services_supabase_auth import SupabaseAuthError, verify_supabase_user
+from services_pagos_pausa import estado as estado_pagos, exigir_pagos_activos
 
 router = APIRouter(prefix="/api/courier", tags=["courier-orders"])
 logger = logging.getLogger(__name__)
+
+
+@router.get("/checkout-status")
+def checkout_status():
+    """Publico: dice si el boton Pagar esta activo o pausado desde el admin."""
+    return estado_pagos()
 
 
 def _extract_bearer(authorization: str | None) -> str | None:
@@ -30,6 +37,7 @@ def create_courier_order(
     Crear un pedido real a partir de una cotizacion validada.
     Valida que la cotizacion pertenezca al usuario, no haya expirado y su estado sea 'active'.
     """
+    exigir_pagos_activos()
     token = _extract_bearer(authorization)
     if not token:
         raise HTTPException(status_code=401, detail="Se requiere Bearer token para crear pedidos.")

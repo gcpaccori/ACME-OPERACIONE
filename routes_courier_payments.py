@@ -23,6 +23,7 @@ from models import (
     YapeReclamoRequest,
 )
 from config import METODO_YAPE_DIRECTO, payment_provider_for, settings, yape_propio_aplica
+from services_pagos_pausa import exigir_pagos_activos
 from services_courier_payments import SupabaseCourierError, SupabaseCourierPayments
 from services_culqi import CulqiService
 from services_izipay import (
@@ -168,6 +169,7 @@ def create_courier_payment_order(
     """
     Crear una orden Culqi para un pedido real del courier en Supabase.
     """
+    exigir_pagos_activos()
     token = bearer_token(authorization)
     supabase = SupabaseCourierPayments()
     started_at = time.perf_counter()
