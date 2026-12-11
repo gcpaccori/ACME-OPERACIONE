@@ -381,3 +381,32 @@ def test_momento_invalido():
     from services_boletas_config import ConfigError, validar
     with pytest.raises(ConfigError):
         validar({"momento": "manana"})
+
+
+def test_endpoint_remoto_forzar_no_espera_la_entrega(fake, monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+    monkeypatch.setattr(settings, "cron_secret", "abc")
+    fake["order"]["status"] = "on_the_way"
+    c = TestClient(main.app)
+    h = {"Authorization": "Bearer abc"}
+    assert c.post("/api/boletas/emitir/11111111-aaaa", headers=h).json() == {"status": "no_corresponde"}
+    assert c.post("/api/boletas/emitir/11111111-aaaa?forzar=true", headers=h).json()["status"] == "emitida"
+
+
+def test_pendientes_solo_busca_entregados_y_no_gasta_la_tanda(fake, monkeypatch):
+    pedidos = []
+    real_get = sb.requests.get
+
+    def get(url, headers=None, params=None, timeout=None):
+        if url.endswith("/orders") and (params or {}).get("payment_status"):
+            pedidos.append(dict(params))
+            return type(real_get(url, headers, params, timeout))(200, [{"id": f"o{i}"} for i in range(5)])
+        return real_get(url, headers, params, timeout)
+
+    monkeypatch.setattr(sb.requests, "get", get)
+    vistos = []
+    monkeypatch.setattr(sb, "emitir_boleta", lambda oid, **k: vistos.append(oid) or (None if oid != "o4" else {"status": "emitida"}))
+    r = sb.emitir_pendientes(limite=1)
+    assert pedidos[0]["or"] == "(status.eq.delivered,order_group_id.not.is.null)"
+    assert vistos == ["o0", "o1", "o2", "o3", "o4"] and r["emitidas"] == 1 and r["omitidos"] == 4

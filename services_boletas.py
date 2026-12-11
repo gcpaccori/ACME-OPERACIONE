@@ -503,6 +503,10 @@ def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
         "select": "id", "payment_status": "eq.paid", "pricing_breakdown": "not.is.null",
         "order": "updated_at.desc", "limit": "200",
     }
+    if cargar_config().get("momento") != "pago":
+        # Solo los ya entregados (o de varios locales, que se revisan por grupo):
+        # los que siguen en camino o se cancelaron no deben ocupar la tanda.
+        params["or"] = "(status.eq.delivered,order_group_id.not.is.null)"
     desde = str(cargar_config()["desde"] or "").strip()
     params["updated_at"] = f"gte.{desde}" if desde else f"gte.{(datetime.now(timezone.utc) - timedelta(days=3)).date().isoformat()}"
     pagados = [str(r["id"]) for r in _sb_get("orders", params)]
@@ -513,8 +517,9 @@ def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
         ids += [oid for oid in pagados if oid not in con_boleta]
 
     vistos: set[str] = set()
+    intentados = 0
     for oid in ids:
-        if oid in vistos or len(vistos) >= limite:
+        if oid in vistos or intentados >= limite:
             continue
         vistos.add(oid)
         resultado["revisados"] += 1
@@ -525,8 +530,10 @@ def emitir_pendientes(limite: int = 40) -> dict[str, Any]:
             resultado["con_error"] += 1
             continue
         if not fila:
-            resultado["omitidos"] += 1
-        elif fila.get("status") == "emitida":
+            resultado["omitidos"] += 1  # no cuenta para la tanda: todavia no corresponde
+            continue
+        intentados += 1
+        if fila.get("status") == "emitida":
             resultado["emitidas"] += 1
         else:
             resultado["con_error"] += 1

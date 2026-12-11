@@ -45,13 +45,14 @@ def _resumen(fila: dict) -> dict:
 
 
 @router.post("/api/boletas/emitir/{order_id}")
-def emitir_desde_otro_servidor(order_id: str, authorization: Optional[str] = Header(default=None)):
-    """Lo llama el backend de pagos que no tiene el certificado, al confirmarse un pago."""
+def emitir_desde_otro_servidor(order_id: str, forzar: bool = False, authorization: Optional[str] = Header(default=None)):
+    """Lo llama el backend de pagos que no tiene el certificado. `forzar` (solo desde el
+    admin de ese backend) la emite sin esperar la entrega."""
     _verificar_secreto(authorization)
     if not boletas_configuradas():
         raise HTTPException(status_code=409, detail="Las boletas estan apagadas o falta el certificado en el servidor de boletas.")
     try:
-        fila = emitir_boleta(order_id)
+        fila = emitir_boleta(order_id, sin_esperar_entrega=forzar)
     except BoletaError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not fila:
@@ -115,7 +116,7 @@ def admin_emitir_boleta(order_id: str, authorization: Optional[str] = Header(def
     _verificar_admin(authorization)
     if emite_en_otro_servidor():
         try:
-            return pedir_al_servidor_de_boletas(f"/api/boletas/emitir/{order_id}")
+            return pedir_al_servidor_de_boletas(f"/api/boletas/emitir/{order_id}?forzar=true")
         except BoletaError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not boletas_configuradas():
