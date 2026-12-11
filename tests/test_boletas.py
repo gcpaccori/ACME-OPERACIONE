@@ -433,3 +433,28 @@ def test_pendientes_solo_busca_entregados_y_no_gasta_la_tanda(fake, monkeypatch)
     r = sb.emitir_pendientes(limite=1)
     assert pedidos[0]["or"] == "(status.eq.delivered,order_group_id.not.is.null)"
     assert vistos == ["o0", "o1", "o2", "o3", "o4"] and r["emitidas"] == 1 and r["omitidos"] == 4
+
+
+def test_pedido_cancelado_no_va_a_sunat_ni_al_cliente(fake):
+    fake["sunat_resp"] = {"estado": "error", "codigo": 140, "descripcion": "en proceso", "notas": [], "cdr_b64": None}
+    sb.emitir_boleta("11111111-aaaa")
+    assert fake["boleta"]["status"] == "error" and len(fake["sunat"]) == 1
+    fake["order"]["status"] = "cancelled"  # pagado, pero cancelado y devuelto a mano
+    fila = sb.emitir_boleta("11111111-aaaa", sin_esperar_entrega=True)
+    assert fila["status"] == "anulada" and "cancelado" in fila["error"]
+    sb.emitir_pendientes()
+    assert len(fake["sunat"]) == 1 and fake["correos"] == []
+
+
+def test_pedido_reembolsado_sin_boleta_no_emite(fake):
+    fake["order"]["payment_status"] = "refunded"
+    assert sb.emitir_boleta("11111111-aaaa", sin_esperar_entrega=True) is None
+    assert fake["sunat"] == [] and fake["correos"] == []
+
+
+def test_boleta_aceptada_de_pedido_cancelado_no_manda_correo(fake):
+    fake["boleta"] = {"id": "b1", "order_id": "11111111-aaaa", "serie": "B001", "numero": 7, "status": "emitida",
+                      "attempts": 1, "email_sent_at": None}
+    fake["order"]["status"] = "cancelled"
+    fila = sb.emitir_boleta("11111111-aaaa", sin_esperar_entrega=True)
+    assert fila["status"] == "emitida" and fake["correos"] == [] and fake["sunat"] == []

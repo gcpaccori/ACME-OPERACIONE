@@ -410,6 +410,8 @@ def emitir_boleta(order_id: str, sin_esperar_entrega: bool = False) -> dict[str,
     if not order:
         logger.warning("boleta: pedido %s no existe", order_id)
         return None
+    if pedido_cancelado(order):
+        return _frenar_boleta_de_cancelado(order)
     if str(order.get("payment_status") or "") != "paid":
         logger.info("boleta: pedido %s no esta pagado, no se emite", order_id)
         return None
@@ -516,6 +518,35 @@ def emitir_boleta_si_corresponde(order_id: str) -> None:
         emitir_boleta(order_id)
     except Exception as exc:  # el cron diario la reintenta
         logger.error("boleta: no se pudo emitir para %s: %s", order_id, exc, exc_info=True)
+
+
+CANCELADOS = {"cancelled", "failed", "rejected"}
+REEMBOLSADOS = {"refunded", "partially_refunded"}
+NOTA_CANCELADO = ("Pedido cancelado o reembolsado: no se envía a SUNAT ni al cliente. "
+                  "Si SUNAT ya la había aceptado, hay que anularla.")
+
+
+def pedido_cancelado(order: dict[str, Any]) -> bool:
+    """Cancelado o reembolsado: nunca lleva boleta de ACME."""
+    return (str(order.get("status") or "") in CANCELADOS
+            or str(order.get("payment_status") or "") in REEMBOLSADOS)
+
+
+def _frenar_boleta_de_cancelado(order: dict[str, Any]) -> dict[str, Any] | None:
+    """No se manda nada. Si quedo una boleta sin aceptar, se marca anulada para que
+    ni el reintento diario ni el boton del admin la vuelvan a enviar."""
+    filas = _sb_get("boletas", {"select": "*", "order_id": f"eq.{order['id']}", "limit": "1"})
+    if not filas:
+        logger.info("boleta: pedido %s cancelado, no se emite", order["id"])
+        return None
+    boleta = filas[0]
+    if boleta.get("status") in ("pendiente", "error"):
+        cambios = {"status": "anulada", "error": NOTA_CANCELADO,
+                   "updated_at": datetime.now(timezone.utc).isoformat()}
+        _sb_patch("boletas", {"id": f"eq.{boleta['id']}"}, cambios)
+        boleta = {**boleta, **cambios}
+        logger.warning("boleta %s-%s: pedido %s cancelado, se frena", boleta.get("serie"), boleta.get("numero"), order["id"])
+    return boleta
 
 
 def ya_tiene_boleta(order_id: str) -> bool:
