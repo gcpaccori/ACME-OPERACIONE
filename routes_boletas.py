@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 import logging
 from typing import Optional
 
@@ -12,7 +13,8 @@ from config import settings
 from routes_admin_pricing import _verificar_admin
 from services_boletas import (
     BoletaError, archivo_de_pedido, boleta_de_prueba, boletas_configuradas, emite_en_otro_servidor, emitir_boleta,
-    emitir_pendientes, listar_boletas, pedir_al_servidor_de_boletas, reenviar_correo,
+    emitir_boleta_si_corresponde, emitir_pendientes, listar_boletas, pedir_al_servidor_de_boletas, reenviar_correo,
+    ya_tiene_boleta,
 )
 from services_boletas_config import CAMPOS, ConfigError, cargar_config, estado_secretos, guardar_config
 
@@ -43,18 +45,39 @@ def _resumen(fila: dict) -> dict:
 
 
 @router.post("/api/boletas/emitir/{order_id}")
-def emitir_desde_otro_servidor(order_id: str, authorization: Optional[str] = Header(default=None)):
-    """Lo llama el backend de pagos que no tiene el certificado, al confirmarse un pago."""
+def emitir_desde_otro_servidor(order_id: str, forzar: bool = False, authorization: Optional[str] = Header(default=None)):
+    """Lo llama el backend de pagos que no tiene el certificado. `forzar` (solo desde el
+    admin de ese backend) la emite sin esperar la entrega."""
     _verificar_secreto(authorization)
     if not boletas_configuradas():
         raise HTTPException(status_code=409, detail="Las boletas estan apagadas o falta el certificado en el servidor de boletas.")
     try:
-        fila = emitir_boleta(order_id)
+        fila = emitir_boleta(order_id, sin_esperar_entrega=forzar)
     except BoletaError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not fila:
         return {"status": "no_corresponde"}
     return _resumen(fila)
+
+
+_ID_PEDIDO = re.compile(r"[0-9a-fA-F-]{8,64}")
+
+
+@router.post("/api/boletas/pedido-entregado/{order_id}")
+def pedido_entregado_aviso(order_id: str):
+    """Aviso de la base de datos (trigger) cuando un pedido pasa a entregado.
+
+    No lleva secreto: solo emite la primera vez y el servidor vuelve a revisar
+    todo (pagado, entregado, cobros de ACME). Los reintentos quedan para el
+    cron diario y el admin, asi nadie puede gastar los intentos desde afuera."""
+    if not _ID_PEDIDO.fullmatch(order_id):
+        raise HTTPException(status_code=400, detail="Pedido no valido.")
+    if not boletas_configuradas() and not emite_en_otro_servidor():
+        return {"status": "apagado"}
+    if ya_tiene_boleta(order_id):
+        return {"status": "ya_tiene"}
+    emitir_boleta_si_corresponde(order_id)
+    return {"status": "ok"}
 
 
 @router.post("/api/boletas/emitir-pendientes")
@@ -93,13 +116,13 @@ def admin_emitir_boleta(order_id: str, authorization: Optional[str] = Header(def
     _verificar_admin(authorization)
     if emite_en_otro_servidor():
         try:
-            return pedir_al_servidor_de_boletas(f"/api/boletas/emitir/{order_id}")
+            return pedir_al_servidor_de_boletas(f"/api/boletas/emitir/{order_id}?forzar=true")
         except BoletaError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not boletas_configuradas():
         raise HTTPException(status_code=409, detail="Las boletas estan apagadas: faltan BOLETAS_ACTIVAS o los datos de SUNAT (RUC, razon social, certificado, usuario SOL).")
     try:
-        fila = emitir_boleta(order_id)
+        fila = emitir_boleta(order_id, sin_esperar_entrega=True)
     except BoletaError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not fila:

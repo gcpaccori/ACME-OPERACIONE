@@ -31,6 +31,9 @@ FILA = "global"
 _CACHE_SEG = 60
 _cache: dict[str, Any] = {"t": 0.0, "valor": None}
 
+MOMENTOS = ("entrega", "pago")
+
+
 # campo -> valor por defecto (de las variables de entorno)
 def _por_defecto() -> dict[str, Any]:
     return {
@@ -38,6 +41,7 @@ def _por_defecto() -> dict[str, Any]:
         "ambiente": settings.sunat_ambiente if settings.sunat_ambiente in ("beta", "produccion") else "beta",
         "serie": settings.boleta_serie or "B001",
         "desde": settings.boletas_desde.strip() or None,
+        "momento": settings.boletas_momento if settings.boletas_momento in MOMENTOS else "entrega",
         "ruc": settings.sunat_ruc,
         "razon_social": settings.sunat_razon_social,
         "nombre_comercial": settings.sunat_nombre_comercial,
@@ -127,6 +131,8 @@ def validar(cambios: dict[str, Any]) -> dict[str, Any]:
         limpio["activas"] = bool(limpio["activas"])
     if "ambiente" in limpio and limpio["ambiente"] not in ("beta", "produccion"):
         raise ConfigError("El ambiente debe ser 'beta' (pruebas) o 'produccion'.")
+    if "momento" in limpio and limpio["momento"] not in MOMENTOS:
+        raise ConfigError("La boleta sale al entregar el pedido ('entrega') o al confirmarse el pago ('pago').")
     if "serie" in limpio:
         limpio["serie"] = str(limpio["serie"] or "").upper()
         if not re.fullmatch(r"B[A-Z0-9]{3}", limpio["serie"]):

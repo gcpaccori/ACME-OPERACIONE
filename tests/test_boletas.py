@@ -107,14 +107,19 @@ def fake(monkeypatch):
         monkeypatch.setattr(settings, k, v)
     db = {
         "order": {"id": "11111111-aaaa", "customer_id": "u1", "payment_status": "paid", "igv_rate": 0.18,
-                  "pricing_breakdown": breakdown_encima(), "order_group_id": None},
+                  "pricing_breakdown": breakdown_encima(), "order_group_id": None, "status": "delivered"},
+        "grupo": None, "payments": [{"provider": "izipay_sdk", "status": "paid"}],
         "boleta": None, "sunat": [], "correos": [], "config": [], "sunat_resp": {"estado": "aceptada", "codigo": 0, "descripcion": "ok", "notas": [], "cdr_b64": "Q0RS"},
     }
 
     def get(url, headers=None, params=None, timeout=None):
         table = url.rsplit("/", 1)[-1]
         if table == "orders":
+            if db["grupo"] is not None and (params or {}).get("order_group_id"):
+                return Resp(200, db["grupo"])
             return Resp(200, [db["order"]])
+        if table == "payments":
+            return Resp(200, db["payments"])
         if table == "profiles":
             return Resp(200, [{"full_name": "Ana Rojas", "email": "ana@x.pe", "dni": "12345678"}])
         if table == "boletas":
@@ -318,3 +323,90 @@ def test_endpoint_para_el_otro_servidor_pide_secreto(fake, monkeypatch):
     assert c.post("/api/boletas/emitir/11111111-aaaa").status_code == 401
     r = c.post("/api/boletas/emitir/11111111-aaaa", headers={"Authorization": "Bearer abc"})
     assert r.status_code == 200 and r.json()["status"] == "emitida"
+
+
+# --- La boleta sale al final del flujo (pedido entregado) ---
+
+def test_no_sale_hasta_entregar(fake):
+    fake["order"]["status"] = "on_the_way"
+    assert sb.emitir_boleta("11111111-aaaa") is None
+    assert fake["sunat"] == [] and fake["boleta"] is None
+    fake["order"]["status"] = "delivered"
+    assert sb.emitir_boleta("11111111-aaaa")["status"] == "emitida"
+
+
+def test_momento_pago_sale_sin_entregar(fake):
+    fake["order"]["status"] = "confirmed"
+    fake["config"] = [{"id": "global", "momento": "pago"}]
+    assert sb.emitir_boleta("11111111-aaaa")["status"] == "emitida"
+
+
+def test_admin_la_emite_sin_esperar(fake):
+    fake["order"]["status"] = "on_the_way"
+    assert sb.emitir_boleta("11111111-aaaa", sin_esperar_entrega=True)["status"] == "emitida"
+
+
+def test_varios_locales_espera_a_que_terminen_todos(fake):
+    fake["order"]["order_group_id"] = "g1"
+    fake["grupo"] = [{"status": "delivered"}, {"status": "on_the_way"}]
+    assert sb.emitir_boleta("11111111-aaaa") is None
+    fake["grupo"] = [{"status": "delivered"}, {"status": "cancelled"}]
+    assert sb.emitir_boleta("11111111-aaaa")["status"] == "emitida"
+
+
+def test_correo_dice_la_pasarela(fake):
+    fake["payments"] = [{"provider": "culqi", "status": "failed"}, {"provider": "yape_propio", "status": "paid"}]
+    fake["boleta"] = None
+    sb.emitir_boleta("11111111-aaaa")
+    fake["boleta"]["order_id"] = "11111111-aaaa"
+    fake["boleta"]["email_sent_at"] = None
+    assert sb._enviar_correo(fake["boleta"])["email_sent_at"]
+    _, _, texto, html, _ = fake["correos"][-1]
+    assert "Pagaste con Yape." in texto and "Pagaste con Yape." in html
+
+
+def test_aviso_de_entrega_emite_una_vez(fake):
+    from fastapi.testclient import TestClient
+    from main import app
+
+    c = TestClient(app)
+    assert c.post("/api/boletas/pedido-entregado/11111111-aaaa").json() == {"status": "ok"}
+    assert fake["boleta"]["status"] == "emitida"
+    assert c.post("/api/boletas/pedido-entregado/11111111-aaaa").json() == {"status": "ya_tiene"}
+    assert len(fake["sunat"]) == 1
+    assert c.post("/api/boletas/pedido-entregado/x;drop").status_code in (400, 404)
+
+
+def test_momento_invalido():
+    from services_boletas_config import ConfigError, validar
+    with pytest.raises(ConfigError):
+        validar({"momento": "manana"})
+
+
+def test_endpoint_remoto_forzar_no_espera_la_entrega(fake, monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+    monkeypatch.setattr(settings, "cron_secret", "abc")
+    fake["order"]["status"] = "on_the_way"
+    c = TestClient(main.app)
+    h = {"Authorization": "Bearer abc"}
+    assert c.post("/api/boletas/emitir/11111111-aaaa", headers=h).json() == {"status": "no_corresponde"}
+    assert c.post("/api/boletas/emitir/11111111-aaaa?forzar=true", headers=h).json()["status"] == "emitida"
+
+
+def test_pendientes_solo_busca_entregados_y_no_gasta_la_tanda(fake, monkeypatch):
+    pedidos = []
+    real_get = sb.requests.get
+
+    def get(url, headers=None, params=None, timeout=None):
+        if url.endswith("/orders") and (params or {}).get("payment_status"):
+            pedidos.append(dict(params))
+            return type(real_get(url, headers, params, timeout))(200, [{"id": f"o{i}"} for i in range(5)])
+        return real_get(url, headers, params, timeout)
+
+    monkeypatch.setattr(sb.requests, "get", get)
+    vistos = []
+    monkeypatch.setattr(sb, "emitir_boleta", lambda oid, **k: vistos.append(oid) or (None if oid != "o4" else {"status": "emitida"}))
+    r = sb.emitir_pendientes(limite=1)
+    assert pedidos[0]["or"] == "(status.eq.delivered,order_group_id.not.is.null)"
+    assert vistos == ["o0", "o1", "o2", "o3", "o4"] and r["emitidas"] == 1 and r["omitidos"] == 4
