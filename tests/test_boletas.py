@@ -410,3 +410,14 @@ def test_pendientes_solo_busca_entregados_y_no_gasta_la_tanda(fake, monkeypatch)
     r = sb.emitir_pendientes(limite=1)
     assert pedidos[0]["or"] == "(status.eq.delivered,order_group_id.not.is.null)"
     assert vistos == ["o0", "o1", "o2", "o3", "o4"] and r["emitidas"] == 1 and r["omitidos"] == 4
+
+
+def test_en_revision_el_correo_va_a_quien_revisa(fake, monkeypatch):
+    monkeypatch.setattr(sb.settings, "boletas_correo_solo_a", "dueno@acme.pe")
+    fila = sb.emitir_boleta("11111111-aaaa")
+    assert fila["status"] == "emitida"
+    para, asunto, _, _, _ = fake["correos"][0]
+    assert para == "dueno@acme.pe" and "ana@x.pe" in asunto and "B001-7" in asunto
+    # Un reenvio puntual del admin si va al correo que se pidio.
+    sb.reenviar_correo("11111111-aaaa", "ana@x.pe")
+    assert fake["correos"][-1][0] == "ana@x.pe"

@@ -163,6 +163,8 @@ class Settings(BaseSettings):
     boletas_desde: str = os.getenv("BOLETAS_DESDE", "")
     # "entrega": la boleta sale cuando el pedido se entrega (fin del flujo). "pago": al confirmarse el pago.
     boletas_momento: str = os.getenv("BOLETAS_MOMENTO", "entrega").strip().lower()
+    # Mientras se revisa: todas las boletas van a este correo y no al cliente.
+    boletas_correo_solo_a: str = os.getenv("BOLETAS_CORREO_SOLO_A", "").strip()
     # Correo de salida (SMTP): Gmail con contrasena de aplicacion, Resend, Zoho...
     smtp_host: str = os.getenv("SMTP_HOST", "")
     smtp_port: int = int(os.getenv("SMTP_PORT", "465"))

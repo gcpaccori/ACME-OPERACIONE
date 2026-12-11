@@ -322,6 +322,11 @@ def _enviar_correo(boleta: dict[str, Any], para: str | None = None) -> dict[str,
     from services_correo import correo_configurado, enviar_correo
 
     destino = (para or boleta.get("customer_email") or "").strip()
+    # En revision: la boleta (real) le llega a quien revisa, no al cliente.
+    # Un reenvio del admin a un correo puntual (para) si se respeta.
+    revision = "" if para else settings.boletas_correo_solo_a
+    if revision:
+        destino = revision
     if not destino:
         return {"email_error": "El pedido no tiene correo."}
     if not correo_configurado():
@@ -347,7 +352,9 @@ def _enviar_correo(boleta: dict[str, Any], para: str | None = None) -> dict[str,
     )
     try:
         enviar_correo(
-            destino, f"Tu boleta electrónica {serie}-{numero} - {em.nombre_comercial}", texto, html,
+            destino,
+            (f"[Revisión - cliente: {boleta.get('customer_email') or 'sin correo'}] " if revision else "")
+            + f"Tu boleta electrónica {serie}-{numero} - {em.nombre_comercial}", texto, html,
             [(f"{nombre}.pdf", pdf, "application/pdf"), (f"{nombre}.xml", boleta["xml_firmado"].encode("utf-8"), "application/xml")],
             remitente=c.get("correo_remitente") or None, responder_a=c.get("correo_responder_a") or None,
         )
