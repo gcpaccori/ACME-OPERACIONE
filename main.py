@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from config import settings
 import routes_courier_payments
+import routes_courier_tips
 import routes_courier_quote
 import routes_courier_orders
 import routes_webhooks
@@ -45,6 +46,7 @@ app.add_middleware(
 
 # Incluir rutas
 app.include_router(routes_courier_payments.router)
+app.include_router(routes_courier_tips.router)
 app.include_router(routes_courier_quote.router)
 app.include_router(routes_courier_orders.router)
 app.include_router(routes_webhooks.router)

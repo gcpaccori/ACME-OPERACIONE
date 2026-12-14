@@ -13,6 +13,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from config import settings
+import services_courier_tips
 from services_courier_payments import SupabaseCourierPayments
 from services_culqi import CulqiService
 from services_izipay import (
@@ -272,6 +273,38 @@ def _revivir_pedido_vencido(order_id: str) -> None:
     logger.error("pago_tardio pedido=%s: el pedido esta cancelado y se pago; requiere devolucion", order_id)
 
 
+_NOT_A_TIP = object()
+
+
+def _apply_tip_if_any(
+    event_type: str, new_status: str, verified: dict[str, Any], object_id: str, provider: str
+) -> Any:
+    """Si el aviso es de una propina la aplica y devuelve el estado aplicado
+    ("paid", "failed" o None); si no es de una propina devuelve _NOT_A_TIP."""
+    if provider not in ("culqi", "yape_propio"):
+        return _NOT_A_TIP
+    metadata = verified.get("metadata") if isinstance(verified.get("metadata"), dict) else {}
+    referencia = str(metadata.get("pedido_id") or metadata.get("order_id") or metadata.get("referencia") or "")
+    try:
+        supabase = SupabaseCourierPayments()
+        tip = services_courier_tips.propina_de_aviso(supabase, verified, object_id, provider)
+    except Exception as exc:
+        if services_courier_tips.tip_id_de_referencia(referencia):
+            logger.error("tip_webhook: no se pudo leer la propina de %s: %s", object_id, exc)
+            return None
+        logger.warning("tip_webhook: no se pudo revisar si %s es propina: %s", object_id, exc)
+        return _NOT_A_TIP
+    if not tip:
+        if services_courier_tips.tip_id_de_referencia(referencia):
+            logger.warning("tip_webhook: propina %s no existe", referencia)
+            return None
+        return _NOT_A_TIP
+    applied = services_courier_tips.aplicar_aviso(supabase, tip, new_status, verified, f"{provider}.{event_type}")
+    logger.info("tip_status_applied provider=%s type=%s tip=%s new_status=%s applied=%s",
+                provider, event_type, tip.get("id"), new_status, applied)
+    return applied
+
+
 def apply_verified_status(
     event_type: str,
     new_status: str,
@@ -286,6 +319,13 @@ def apply_verified_status(
     """
     obj = obj or {}
     object_id = str(verified.get("id") or obj.get("id") or "")
+
+    # Propinas despues de la entrega: van aparte del pedido y nunca tocan su
+    # pago. Se reconocen antes de buscar el pedido.
+    tip_status = _apply_tip_if_any(event_type, new_status, verified, object_id, provider)
+    if tip_status is not _NOT_A_TIP:
+        return tip_status
+
     order_id = _order_id_from_metadata(verified) or _find_order_id_from_payment(object_id)
     if not order_id:
         logger.warning("culqi_webhook: no se pudo resolver order_id para %s", object_id)
