@@ -358,7 +358,9 @@ def calculate_road_distance_km(lat1: float, lng1: float, lat2: float, lng2: floa
     return fallback_km
 
 
-def calculate_payment_processing_fee(amount: float, payment_method: str = "card") -> dict[str, Any]:
+def calculate_payment_processing_fee(
+    amount: float, payment_method: str = "card", *, provider: str | None = None
+) -> dict[str, Any]:
     """Comision de la pasarela que cobra este medio de pago, sobre todo el pedido.
 
     Tarjeta por Izipay: tasa + fijo en soles, ambos con IGV.
@@ -366,6 +368,9 @@ def calculate_payment_processing_fee(amount: float, payment_method: str = "card"
     inafecta). Tarjeta por Culqi: tasa + fijo
     en USD. La comision se sube de forma que, despues de que la pasarela
     descuente su parte, llegue completo el monto original.
+
+    Con provider se fija la pasarela en vez de usar la activa (las propinas
+    con tarjeta o Yape van siempre por Culqi).
     """
     yape_directo_fee = yape_directo_payment_fee(amount)
     if yape_propio_aplica(payment_method, int(round((max(0.0, amount) + yape_directo_fee) * 100))):
@@ -386,7 +391,7 @@ def calculate_payment_processing_fee(amount: float, payment_method: str = "card"
     # Yape directo que no aplica (monto grande o pasarela apagada) se cotiza
     # como Yape normal por Culqi.
     method = "yape" if payment_method in ("yape", METODO_YAPE_DIRECTO) else "card"
-    provider = payment_provider_for(method)
+    provider = provider or payment_provider_for(method)
     igv = max(0.0, float(settings.igv_rate or 0.0))
     min_fee = 0.0
     min_fee_below = 0.0

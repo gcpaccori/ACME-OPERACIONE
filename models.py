@@ -380,3 +380,64 @@ class AdminRefundResponse(BaseModel):
     refund_id: Optional[str] = None
     amount: Optional[float] = None
     mensaje: str
+
+
+# ============ PROPINAS DESPUES DE LA ENTREGA ============
+class CourierTipOrderRequest(BaseModel):
+    """Abre el cobro de una propina para un pedido ya entregado."""
+    order_id: str = Field(..., min_length=1)
+    # Propina para el repartidor, en soles (sin la comision del medio de pago).
+    monto: float = Field(..., gt=0, le=100)
+    # "card" y "yape" van por Culqi; "yape_directo" por la pasarela Yape propia.
+    payment_method: Literal["card", "yape", "yape_directo"]
+    email_cliente: Optional[EmailStr] = None
+    nombre_cliente: Optional[str] = None
+    telefono_cliente: Optional[str] = None
+    nombre_pagador_yape: Optional[str] = Field(default=None, max_length=120)
+
+
+class CourierTipOrderResponse(BaseModel):
+    tip_id: str
+    courier_order_id: str
+    # Orden Culqi (ord_...) o sesion de Yape propio.
+    order_id: str
+    provider: str
+    propina: float
+    comision: float
+    # Lo que paga el cliente: propina + comision (con Yape directo puede
+    # pedirse unos centimos mas; el monto exacto viene en yape_propio).
+    monto_centimos: int
+    mensaje: str
+    yape_propio: Optional[Dict[str, Any]] = None
+
+
+class CourierTipChargeRequest(BaseModel):
+    """Cobra con tarjeta (token de Culqi Checkout) la propina abierta con /tip/order."""
+    order_id: str = Field(..., min_length=1)
+    tip_id: str = Field(..., min_length=1)
+    token: str = Field(..., min_length=1)
+    email_cliente: Optional[EmailStr] = None
+    nombre_cliente: Optional[str] = None
+
+
+class CourierTipChargeResponse(BaseModel):
+    exito: bool
+    tip_id: str
+    courier_order_id: str
+    status: str
+    transaccion_id: Optional[str] = None
+    mensaje: str
+
+
+class CourierTipSyncRequest(BaseModel):
+    order_id: str = Field(..., min_length=1)
+
+
+class CourierTipSyncResponse(BaseModel):
+    courier_order_id: str
+    tip_id: Optional[str] = None
+    # pendiente | pagada | fallida | anulada, o None si el pedido no tiene propina abierta.
+    status: Optional[str] = None
+    propina: Optional[float] = None
+    # orders.tip_amount despues de sincronizar.
+    tip_amount: float = 0

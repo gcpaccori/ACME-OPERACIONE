@@ -98,7 +98,10 @@ class SupabaseCourierPayments:
             "orders",
             bearer_token=bearer_token,
             params={
-                "select": "id,order_code,customer_id,total,currency,payment_status,payment_method_id,status,order_group_id,group_position,quote_id",
+                "select": (
+                    "id,order_code,customer_id,total,currency,payment_status,payment_method_id,status,"
+                    "order_group_id,group_position,quote_id,tip_amount,current_driver_id,is_settled"
+                ),
                 "id": f"eq.{order_id}",
                 "limit": "1",
             },
@@ -439,6 +442,98 @@ class SupabaseCourierPayments:
                 "created_at": datetime.now(timezone.utc).isoformat(),
             },
         )
+
+    # ------------------------------------------------------------------
+    # order_tips - propinas despues de la entrega
+    # (supabase/migrations/202610300001_empaquetado_y_propinas.sql y
+    # 202610300003_order_tips_comision.sql en ACME-WEB)
+    # ------------------------------------------------------------------
+
+    _TIP_SELECT = (
+        "id,order_id,customer_id,driver_id,amount,fee_amount,payment_method,provider,"
+        "external_reference,provider_transaction_id,status,nota,created_at,paid_at"
+    )
+
+    def get_live_tip(self, order_id: str) -> dict[str, Any] | None:
+        """La propina viva del pedido (pendiente o pagada); hay a lo mas una."""
+        rows = self._request(
+            "GET",
+            "order_tips",
+            params={
+                "select": self._TIP_SELECT,
+                "order_id": f"eq.{order_id}",
+                "status": "in.(pendiente,pagada)",
+                "order": "created_at.desc",
+                "limit": "1",
+            },
+        )
+        return rows[0] if rows else None
+
+    def get_tip(self, tip_id: str) -> dict[str, Any] | None:
+        rows = self._request(
+            "GET",
+            "order_tips",
+            params={"select": self._TIP_SELECT, "id": f"eq.{tip_id}", "limit": "1"},
+        )
+        return rows[0] if rows else None
+
+    def find_tip_by_reference(self, external_reference: str) -> dict[str, Any] | None:
+        rows = self._request(
+            "GET",
+            "order_tips",
+            params={
+                "select": self._TIP_SELECT,
+                "external_reference": f"eq.{external_reference}",
+                "order": "created_at.desc",
+                "limit": "1",
+            },
+        )
+        return rows[0] if rows else None
+
+    def insert_tip(self, data: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        rows = self._request(
+            "POST",
+            "order_tips",
+            json={"id": str(uuid4()), "status": "pendiente", "created_at": now, "updated_at": now, **data},
+            prefer="return=representation",
+        )
+        return rows[0]
+
+    def update_tip(self, tip_id: str, data: dict[str, Any], *, only_status: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+        """Actualiza la propina; con only_status solo si sigue en alguno de esos estados.
+        Devuelve las filas tocadas (vacio si el estado ya habia cambiado)."""
+        params = {"id": f"eq.{tip_id}"}
+        if only_status:
+            params["status"] = f"in.({','.join(only_status)})"
+        rows = self._request(
+            "PATCH",
+            "order_tips",
+            params=params,
+            json={**data, "updated_at": datetime.now(timezone.utc).isoformat()},
+            prefer="return=representation",
+        )
+        return rows or []
+
+    def credit_order_tip(self, order_id: str, amount: float) -> bool:
+        """Pone la propina en orders.tip_amount solo si el pedido aun no tiene.
+        Asi repetirlo no la suma dos veces. Devuelve si la puso ahora."""
+        rows = self._request(
+            "PATCH",
+            "orders",
+            params={"id": f"eq.{order_id}", "tip_amount": "eq.0"},
+            json={"tip_amount": round(float(amount), 2), "updated_at": datetime.now(timezone.utc).isoformat()},
+            prefer="return=representation",
+        )
+        return bool(rows)
+
+    def get_order_tip_state(self, order_id: str) -> dict[str, Any] | None:
+        rows = self._request(
+            "GET",
+            "orders",
+            params={"select": "id,tip_amount,is_settled,current_driver_id", "id": f"eq.{order_id}", "limit": "1"},
+        )
+        return rows[0] if rows else None
 
     # ------------------------------------------------------------------
     # payment_attempts - idempotencia
