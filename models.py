@@ -363,6 +363,37 @@ class CourierCreateOrderResponse(BaseModel):
     total: float
     payment_status: str
 
+# ============ RECOJOS (ENCARGOS) ============
+class CourierErrandQuoteRequest(BaseModel):
+    pickup_lat: float
+    pickup_lng: float
+    dropoff_lat: float
+    dropoff_lng: float
+    payment_method: str = Field(default='card')
+
+class CourierErrandQuoteResponse(BaseModel):
+    quote_id: str
+    delivery_fee: float
+    # Tarifa de servicio, IGV y comision de pago juntos.
+    fees: float
+    total: float
+    peak: bool
+    surcharge_rate: float
+    zone_label: str = ""
+    expires_at: str
+
+class CourierErrandOrderRequest(BaseModel):
+    quote_id: str = Field(..., min_length=1)
+    sender_name: str = Field(..., min_length=2, max_length=80)
+    sender_phone: str
+    recipient_name: str = Field(..., min_length=2, max_length=80)
+    recipient_phone: str
+    item: str = Field(..., min_length=2, max_length=300)
+    pickup_address: str = Field(..., min_length=1, max_length=300)
+    pickup_reference: Optional[str] = Field(default=None, max_length=300)
+    dropoff_address: str = Field(..., min_length=1, max_length=300)
+    dropoff_reference: Optional[str] = Field(default=None, max_length=300)
+
 # ============ WEBHOOK CULQI ============
 class CulqiWebhookPayload(BaseModel):
     id: Optional[str] = None

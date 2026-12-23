@@ -5,6 +5,7 @@ import routes_courier_payments
 import routes_courier_tips
 import routes_courier_quote
 import routes_courier_orders
+import routes_courier_errands
 import routes_webhooks
 import routes_admin_refunds
 import routes_admin_yape
@@ -49,6 +50,7 @@ app.include_router(routes_courier_payments.router)
 app.include_router(routes_courier_tips.router)
 app.include_router(routes_courier_quote.router)
 app.include_router(routes_courier_orders.router)
+app.include_router(routes_courier_errands.router)
 app.include_router(routes_webhooks.router)
 app.include_router(routes_admin_refunds.router)
 app.include_router(routes_admin_yape.router)
