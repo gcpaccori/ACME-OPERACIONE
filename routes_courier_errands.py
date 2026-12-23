@@ -12,7 +12,13 @@ from models import (
     CourierErrandQuoteRequest,
     CourierErrandQuoteResponse,
 )
-from services_courier_errands import ERRAND_BRANCH_ID, errand_fee, errand_notes, normalize_phone
+from services_courier_errands import (
+    ERRAND_BRANCH_ID,
+    address_changed,
+    errand_fee,
+    errand_notes,
+    normalize_phone,
+)
 from services_courier_orders import SupabaseOrderError, SupabaseOrderService
 from services_courier_quote import SupabaseQuoteError, SupabaseQuoteService, calculate_road_distance_km
 from services_pagos_pausa import exigir_pagos_activos
@@ -79,6 +85,8 @@ def quote_errand(payload: CourierErrandQuoteRequest, authorization: str | None =
             "pickup_lng": pickup[1],
             "dropoff_lat": dropoff[0],
             "dropoff_lng": dropoff[1],
+            "pickup_address": payload.pickup_address,
+            "dropoff_address": payload.dropoff_address,
             "surcharge_rate": fee["surcharge_rate"],
         },
     }
@@ -143,6 +151,11 @@ def create_errand_order(payload: CourierErrandOrderRequest, authorization: str |
         if not quote or not errand or str(quote.get("branch_id")) != ERRAND_BRANCH_ID:
             raise HTTPException(status_code=422, detail="El precio vencio. Vuelve a cotizar el recojo.")
 
+        for key in ("pickup_address", "dropoff_address"):
+            if not errand.get(key) or address_changed(errand[key], data.get(key)):
+                raise HTTPException(status_code=422, detail="La direccion cambio. Vuelve a cotizar el recojo.")
+            data[key] = errand[key]
+
         result = orders.create_order_from_quote(
             quote=quote,
             delivery_data={
@@ -150,6 +163,17 @@ def create_errand_order(payload: CourierErrandOrderRequest, authorization: str |
                 "special_instructions": errand_notes(data),
                 "recipient_name": data["recipient_name"],
                 "recipient_phone": data["recipient_phone"],
+                # Va en la misma fila de entrega: sin esto el repartidor
+                # seria enviado a la sucursal y no al punto de recojo.
+                "extra_detail": {
+                    "pickup_lat": errand["pickup_lat"],
+                    "pickup_lng": errand["pickup_lng"],
+                    "pickup_address": data["pickup_address"],
+                    "pickup_reference": data.get("pickup_reference"),
+                    "pickup_item": data["item"],
+                    "pickup_contact_name": data["sender_name"],
+                    "pickup_contact_phone": data["sender_phone"],
+                },
                 "address": {
                     "line1": data["dropoff_address"],
                     "reference": data.get("dropoff_reference"),
@@ -163,19 +187,6 @@ def create_errand_order(payload: CourierErrandOrderRequest, authorization: str |
             },
             customer_id=customer_id,
             bearer_token=token,
-        )
-        orders.save_errand_pickup(
-            result["order_id"],
-            {
-                "pickup_lat": errand["pickup_lat"],
-                "pickup_lng": errand["pickup_lng"],
-                "pickup_address": data["pickup_address"],
-                "pickup_reference": data.get("pickup_reference"),
-                "pickup_item": data["item"],
-                "pickup_contact_name": data["sender_name"],
-                "pickup_contact_phone": data["sender_phone"],
-            },
-            token,
         )
     except SupabaseOrderError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

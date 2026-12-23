@@ -106,23 +106,6 @@ class SupabaseOrderService:
             raise SupabaseOrderError(f"Sucursal '{branch_id}' no encontrada en Supabase.")
         return rows[0]
 
-    def save_errand_pickup(self, order_id: str, pickup: dict[str, Any], bearer_token: str | None = None) -> None:
-        """Punto de recojo y quien entrega. Las notas del pedido ya lo dicen
-        todo, asi que un fallo aqui se registra y no pierde el pedido."""
-        for payload in (pickup, {k: v for k, v in pickup.items() if k != "pickup_contact_phone"}):
-            try:
-                self._request(
-                    "PATCH",
-                    "order_delivery_details",
-                    bearer_token=bearer_token,
-                    params={"order_id": f"eq.{order_id}"},
-                    json=payload,
-                    prefer="return=minimal",
-                )
-                return
-            except SupabaseOrderError as exc:
-                logger.warning("errand_pickup_not_saved order_id=%s: %s", order_id, exc)
-
     def create_order_from_quote(
         self,
         quote: dict[str, Any],
@@ -394,6 +377,8 @@ class SupabaseOrderService:
                     "estimated_distance_km": quote.get("distance_km"),
                     "recipient_name": delivery_data.get("recipient_name"),
                     "recipient_phone": delivery_data.get("recipient_phone"),
+                    # Columnas propias de un recojo; vacio en un pedido normal.
+                    **(delivery_data.get("extra_detail") or {}),
                     "created_at": now,
                     "updated_at": now,
                 }

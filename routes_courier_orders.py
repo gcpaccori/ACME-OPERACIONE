@@ -5,6 +5,7 @@ import logging
 from fastapi import APIRouter, Header, HTTPException
 
 from models import CourierCreateOrderRequest, CourierCreateOrderResponse
+from services_courier_errands import ERRAND_BRANCH_ID
 from services_courier_orders import SupabaseOrderError, SupabaseOrderService
 from services_supabase_auth import SupabaseAuthError, verify_supabase_user
 from services_pagos_pausa import estado as estado_pagos, exigir_pagos_activos
@@ -57,6 +58,11 @@ def create_courier_order(
                 status_code=422,
                 detail="La cotizacion no existe, ha expirado o no pertenece al usuario.",
             )
+
+        # Un recojo se crea por su ruta: esta aceptaria cualquier direccion
+        # con el precio de los puntos cotizados.
+        if (quote.get("pricing_breakdown") or {}).get("errand") or str(quote.get("branch_id")) == ERRAND_BRANCH_ID:
+            raise HTTPException(status_code=422, detail="Esta cotizacion es de un recojo.")
 
         # Construir datos de entrega
         addr_data: dict | None = None

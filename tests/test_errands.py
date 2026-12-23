@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from services_courier_errands import errand_fee, errand_notes, is_peak, normalize_phone
+from services_courier_errands import address_changed, errand_fee, errand_notes, is_peak, normalize_phone
 from services_courier_tariffs import load_tariff_config, sector_fee_for_point, point_in_coverage_polygon
 
 
@@ -58,3 +58,15 @@ def test_notas_llevan_los_dos_contactos():
         "recipient_phone": "912345678",
     })
     assert "Ana - 987654321" in notes and "Max - 912345678" in notes
+
+
+def test_rechaza_el_mismo_punto():
+    lat, lng = inside_points()[0][:2]
+    for other in ((lat, lng), (lat + 0.0001, lng)):  # ~11 m
+        with pytest.raises(ValueError, match="mismo"):
+            errand_fee((lat, lng), other, distance_km=0, moment=utc(21, 10))
+
+
+def test_detecta_direccion_cambiada():
+    assert address_changed("Jr. A", "Jr. C")
+    assert not address_changed("Jr. A", " Jr. A ") and not address_changed("Jr. A", None)
