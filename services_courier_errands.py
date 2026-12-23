@@ -10,6 +10,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from services_courier_quote import calculate_distance_km
 from services_courier_tariffs import calculate_courier_tariff, point_in_coverage_polygon
 
 # Comercio de servicio creado por sql/2026-10-10_recojos_comercio.sql (app cliente).
@@ -18,6 +19,9 @@ ERRAND_BRANCH_ID = "00000000-ac3e-4ec0-0000-000000000002"
 # Debe coincidir con lib/shared/utils/pickup_pricing.dart de la app cliente.
 PEAK_SURCHARGE = 0.60
 OFF_PEAK_SURCHARGE = 0.50
+
+# Dos marcas mas cerca que esto son el mismo sitio (margen del GPS).
+MIN_SEPARATION_M = 30
 
 _LIMA = timezone(timedelta(hours=-5))  # Peru no cambia de hora.
 
@@ -42,7 +46,12 @@ def errand_fee(
     moment: datetime,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Precio del envio de un recojo. ValueError si un punto queda fuera."""
+    """Precio del envio de un recojo.
+
+    ValueError si un punto queda fuera o si recojo y entrega son el mismo.
+    """
+    if calculate_distance_km(*pickup, *dropoff) * 1000 < MIN_SEPARATION_M:
+        raise ValueError("El punto de recojo y el de entrega no pueden ser el mismo.")
     for label, (lat, lng) in (("recojo", pickup), ("entrega", dropoff)):
         if point_in_coverage_polygon(lat, lng, config) is not True:
             raise ValueError(f"El punto de {label} esta fuera de la zona de cobertura.")
@@ -74,6 +83,11 @@ def normalize_phone(value: str) -> str:
     if not re.fullmatch(r"9\d{8}", digits):
         raise ValueError("Escribe un celular valido de 9 digitos.")
     return digits
+
+
+def address_changed(quoted: str, sent: str | None) -> bool:
+    """True si al crear el pedido llega una direccion distinta a la cotizada."""
+    return sent is not None and sent.strip() != quoted.strip()
 
 
 def errand_notes(data: dict[str, Any]) -> str:

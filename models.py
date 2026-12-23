@@ -369,6 +369,9 @@ class CourierErrandQuoteRequest(BaseModel):
     pickup_lng: float
     dropoff_lat: float
     dropoff_lng: float
+    # Las direcciones se fijan al cotizar: el pedido usa estas.
+    pickup_address: str = Field(..., min_length=1, max_length=300)
+    dropoff_address: str = Field(..., min_length=1, max_length=300)
     payment_method: str = Field(default='card')
 
 class CourierErrandQuoteResponse(BaseModel):
@@ -389,9 +392,10 @@ class CourierErrandOrderRequest(BaseModel):
     recipient_name: str = Field(..., min_length=2, max_length=80)
     recipient_phone: str
     item: str = Field(..., min_length=2, max_length=300)
-    pickup_address: str = Field(..., min_length=1, max_length=300)
+    # Opcionales: si llegan, deben ser las mismas de la cotizacion.
+    pickup_address: Optional[str] = Field(default=None, max_length=300)
     pickup_reference: Optional[str] = Field(default=None, max_length=300)
-    dropoff_address: str = Field(..., min_length=1, max_length=300)
+    dropoff_address: Optional[str] = Field(default=None, max_length=300)
     dropoff_reference: Optional[str] = Field(default=None, max_length=300)
 
 # ============ WEBHOOK CULQI ============
