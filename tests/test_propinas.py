@@ -232,7 +232,7 @@ def test_limites(entorno):
 
 def test_respeta_la_pausa_de_pagos_al_abrir(entorno, monkeypatch):
     services_pagos_pausa._cache.update(t=0.0, valor=None)
-    monkeypatch.setattr(services_pagos_pausa, "_leer", lambda: {"pausado": True, "mensaje": "Pausado"})
+    monkeypatch.setattr(services_pagos_pausa, "_leer", lambda clave=None: {"pausado": True, "mensaje": "Pausado"})
     assert abrir(entorno).status_code == 503
 
 

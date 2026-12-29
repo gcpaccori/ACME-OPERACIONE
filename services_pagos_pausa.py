@@ -23,13 +23,17 @@ from config import settings
 logger = logging.getLogger(__name__)
 
 CLAVE = "pagos_pausados"
+# Solo la web (acmepedidos.com): oculta el boton Pagar alli, la app sigue normal.
+# El servidor NO la hace cumplir, para que la app pueda comprar.
+CLAVE_WEB = "compras_web_pausadas"
+WEB_PAUSADA_SI_NO_HAY_FILA = True
 MENSAJE_POR_DEFECTO = "Pagos pausados temporalmente. Vuelve a intentarlo más tarde."
 PAUSADO_SI_NO_HAY_FILA = True
 _CACHE_SEG = 20
 _cache: dict[str, Any] = {"t": 0.0, "valor": None}
 
 
-def _leer() -> dict[str, Any] | None:
+def _leer(clave: str = CLAVE) -> dict[str, Any] | None:
     if not settings.supabase_url or not settings.supabase_service_role_key:
         return None
     key = settings.supabase_service_role_key
@@ -37,7 +41,7 @@ def _leer() -> dict[str, Any] | None:
         resp = requests.get(
             f"{settings.supabase_url.rstrip('/')}/rest/v1/system_settings",
             headers={"apikey": key, "Authorization": f"Bearer {key}", "Accept": "application/json"},
-            params={"key": f"eq.{CLAVE}", "select": "value_json", "limit": "1"},
+            params={"key": f"eq.{clave}", "select": "value_json", "limit": "1"},
             timeout=6,
         )
     except Exception as exc:
@@ -54,14 +58,18 @@ def _leer() -> dict[str, Any] | None:
 
 
 def estado() -> dict[str, Any]:
-    """{"pausado": bool, "mensaje": str}"""
+    """{"pausado": bool (web y app), "web_pausado": bool (solo web), "mensaje": str}"""
     ahora = time.monotonic()
     if _cache["valor"] is not None and ahora - _cache["t"] < _CACHE_SEG:
         return dict(_cache["valor"])
-    fila = _leer()
+    fila = _leer(CLAVE)
     pausado = PAUSADO_SI_NO_HAY_FILA if fila is None else bool(fila.get("pausado"))
     mensaje = str((fila or {}).get("mensaje") or "").strip() or MENSAJE_POR_DEFECTO
-    valor = {"pausado": pausado, "mensaje": mensaje}
+    fila_web = _leer(CLAVE_WEB)
+    web_pausado = WEB_PAUSADA_SI_NO_HAY_FILA if fila_web is None else bool(fila_web.get("pausado"))
+    if web_pausado and not pausado:
+        mensaje = str((fila_web or {}).get("mensaje") or "").strip() or MENSAJE_POR_DEFECTO
+    valor = {"pausado": pausado, "web_pausado": pausado or web_pausado, "mensaje": mensaje}
     _cache.update(t=ahora, valor=valor)
     return dict(valor)
 
