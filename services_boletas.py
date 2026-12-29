@@ -44,10 +44,11 @@ CONCEPTOS_ACME: dict[str, tuple[str, str]] = {
     "delivery": ("DELIVERY-FEE", "Servicio logístico de envío"),
     "multi_store": ("MULTI-STORE-FEE", "Recargo por pedido de varios locales"),
     "product_markup": ("SERVICE-MARKUP", "Servicio de gestión de compra"),
+    "weather": ("WEATHER-FEE", "Recargo por lluvia o festividad"),
     "service_fee": ("SERVICE-FEE", "Tarifa de servicio"),
     "gateway": ("PAYMENT-FEE", "Comisión por medio de pago"),
 }
-CON_IGV_EN_COBROS = ("delivery", "multi_store", "product_markup", "service_fee")
+CON_IGV_EN_COBROS = ("delivery", "multi_store", "product_markup", "weather", "service_fee")
 
 
 class BoletaError(Exception):

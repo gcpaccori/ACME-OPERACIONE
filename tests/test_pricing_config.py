@@ -48,12 +48,13 @@ def con(**cambios):
 
 def test_por_defecto_cobra_igual_que_antes():
     # Ejemplo del PDF: torta S/ 8 + envio S/ 7.
+    sin_minimo = con(gateways__culqi_yape__min_products=0)
     r = torta()
     assert r["service_fee"] == 0.96
     assert r["igv_amount"] == 1.43
     assert r["total"] == 18.02
     assert torta(method="card")["total"] == 18.97
-    assert torta(method="yape")["total"] == 20.89
+    assert torta(sin_minimo, method="yape")["total"] == 20.89
 
 
 def test_el_cliente_ve_solo_tres_grupos_que_suman_el_total():
@@ -168,7 +169,7 @@ def test_validacion_con_mensajes_claros():
 def test_simulador_admin_con_envio_a_mano():
     from routes_admin_pricing import SimulateRequest, simulate
 
-    out = simulate(SimulateRequest(items=[{"price": 8}], delivery_fee=7))
+    out = simulate(SimulateRequest(config=con(gateways__culqi_yape__min_products=0), items=[{"price": 8}], delivery_fee=7))
     totales = {r["method"]: r["total"] for r in out["results"]}
     assert totales == {"yape_directo": 18.02, "card": 18.97, "yape": 20.89}
 
@@ -202,3 +203,60 @@ def test_tope_yape_directo_cuenta_la_comision_en_modo_costo(monkeypatch):
     # S/ 98 + 2.98% pasa los S/ 100: debe cotizarse como Yape normal.
     assert gateway_fee(cfg, "yape_directo", 98.0)["key"] != "yape_directo"
     assert gateway_fee(cfg, "yape_directo", 50.0)["key"] == "yape_directo"
+
+
+def test_tarifa_sobre_el_precio_con_el_15_por_ciento():
+    cfg = con(
+        product_markup__rate=0.15,
+        service_fee__base=["products", "product_markup"],
+        service_fee__tiers=[{"up_to": 100, "rate": 0.022}, {"up_to": None, "rate": 0.018}],
+        igv__applies_to__product_markup=False,
+    )
+    r = compute_order_pricing(cfg, lines=[
+        {"line_total": 20, "quantity": 2}, {"line_total": 5, "quantity": 1, "exempt": True},
+    ], delivery_fee=6, payment_method="card")
+    assert r["product_markup"] == 3.0
+    # 2.2% de S/ 23 (20 + 15%); la bebida no entra.
+    assert r["service_fee"] == 0.51
+    assert r["igv_by"]["product_markup"] == 0
+    # 90 con el 15% pasa de S/ 100: tramo de 1.8%.
+    grande = compute_order_pricing(cfg, lines=[{"line_total": 90, "quantity": 1}], delivery_fee=6, payment_method="card")
+    assert grande["service_fee"] == 1.86
+
+
+def test_yape_culqi_solo_desde_25_soles_en_productos():
+    cfg = con(product_markup__rate=0.15)
+
+    def pedir(precio, exento=0.0):
+        lineas = [{"line_total": precio, "quantity": 1}, {"line_total": exento, "quantity": 1, "exempt": True}]
+        return compute_order_pricing(cfg, lines=lineas, delivery_fee=6, payment_method="yape")
+
+    with pytest.raises(ValueError, match="desde S/ 25.00"):
+        pedir(21)  # 24.15 con la condicion
+    # Las bebidas exentas no ayudan a llegar.
+    with pytest.raises(ValueError):
+        pedir(10, exento=30)
+    assert pedir(22)["total"] > 0  # 25.30
+
+
+def test_recargo_por_lluvia_va_aparte_del_envio():
+    cfg = con(igv__mode="included")
+    base = torta(cfg, method="card")
+    r = torta(cfg, method="card", weather_fee=3.5)
+    assert r["delivery_fee"] == base["delivery_fee"] == 7
+    assert r["total"] > base["total"] + 3.49
+    assert {g["key"]: g["amount"] for g in r["client_groups"]}["lluvia"] == 3.5
+    recojo = torta(cfg, method="card", weather_fee=3.5, fulfillment_type="pickup")
+    assert recojo["weather_fee"] == 0
+
+
+def test_boton_unico_de_culqi_no_depende_de_la_pasarela_activa(monkeypatch):
+    from config import settings
+
+    monkeypatch.setattr(settings, "payment_provider", "izipay")
+    monkeypatch.setattr(settings, "culqi_public_key", "pk")
+    monkeypatch.setattr(settings, "culqi_private_key", "sk")
+    r = torta(method="culqi")
+    assert r["gateway"]["key"] == "culqi_card" and r["gateway"]["provider"] == "culqi"
+    assert r["yape_culqi_allowed"] is False
+    assert torta(method="card")["gateway"]["key"] == "izipay"

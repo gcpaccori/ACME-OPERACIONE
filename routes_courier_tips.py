@@ -83,7 +83,8 @@ def abrir_propina(payload: CourierTipOrderRequest, authorization: str | None = H
     supabase = SupabaseCourierPayments()
     order = _pedido_del_cliente(supabase, payload.order_id, token)
     order_id = str(order["id"])
-    metodo = payload.payment_method
+    # El boton unico de Culqi se cobra como tarjeta: las propinas ya van por Culqi.
+    metodo = "card" if payload.payment_method == "culqi" else payload.payment_method
 
     if order.get("status") != "delivered":
         raise HTTPException(status_code=409, detail="Solo puedes dejar propina cuando tu pedido ya fue entregado.")

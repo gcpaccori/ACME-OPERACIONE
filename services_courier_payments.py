@@ -127,6 +127,19 @@ class SupabaseCourierPayments:
                 order["total"] = groups[0].get("total")
         return order
 
+    def quote_allows_yape(self, quote_id: str | None, bearer_token: str | None = None) -> bool:
+        """Si la cotizacion llega al minimo de productos para Yape por Culqi."""
+        if not quote_id:
+            return True
+        rows = self._request(
+            "GET",
+            "order_quotes",
+            bearer_token=bearer_token,
+            params={"select": "pricing_breakdown", "id": f"eq.{quote_id}", "limit": "1"},
+        )
+        breakdown = (rows[0].get("pricing_breakdown") or {}) if rows else {}
+        return breakdown.get("yape_culqi_allowed") is not False
+
     def get_quote_payment_method(self, quote_id: str | None, bearer_token: str | None = None) -> str | None:
         """Medio de pago con el que se cotizo el pedido (la comision del total depende de el)."""
         if not quote_id:

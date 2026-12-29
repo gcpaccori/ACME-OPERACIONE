@@ -204,7 +204,7 @@ def create_courier_payment_order(
             # no aplica: cobrarlo por otra pasarela dejaria la comision sin cubrir.
             raise HTTPException(status_code=409, detail="Yape directo no esta disponible ahora. Vuelve a cotizar con otro medio de pago.")
         try:
-            provider = payment_provider_for(payload.payment_method)
+            provider = payment_provider_for(metodo)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         if provider == "izipay_sdk":
@@ -792,6 +792,10 @@ def charge_courier_payment(
             raise HTTPException(status_code=400, detail="Culqi requiere un monto minimo de S/ 6.00 para cobrar este pedido.")
         if amount > CULQI_MAX_ORDER_AMOUNT:
             raise HTTPException(status_code=400, detail="El monto del pedido excede el limite permitido por Culqi.")
+        # Compra minima de Yape por Culqi, aunque el checkout ofrezca Yape a un
+        # pedido cotizado como tarjeta.
+        if str(payload.token).startswith("ype_") and not supabase.quote_allows_yape(order.get("quote_id"), token):
+            raise HTTPException(status_code=409, detail="Yape esta disponible desde S/ 25.00 en productos. Paga con tarjeta o Yape directo.")
 
         payment_method_id = order.get("payment_method_id") or supabase.get_online_payment_method_id(token)
         payment_id = payload.payment_id

@@ -391,7 +391,7 @@ def calculate_payment_processing_fee(
     # Yape directo que no aplica (monto grande o pasarela apagada) se cotiza
     # como Yape normal por Culqi.
     method = "yape" if payment_method in ("yape", METODO_YAPE_DIRECTO) else "card"
-    provider = provider or payment_provider_for(method)
+    provider = provider or payment_provider_for("culqi" if payment_method == "culqi" else method)
     igv = max(0.0, float(settings.igv_rate or 0.0))
     min_fee = 0.0
     min_fee_below = 0.0

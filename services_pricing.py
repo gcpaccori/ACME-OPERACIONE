@@ -39,7 +39,9 @@ ROW_ID = "global"
 CACHE_SECONDS = 30.0
 
 GROUPS = ("producto", "envio", "comision")
-SERVICE_FEE_BASES = ("products", "delivery", "multi_store")
+# product_markup: la condicion de los productos que entran en la base, para que
+# la tarifa se calcule sobre el precio que ve el cliente.
+SERVICE_FEE_BASES = ("products", "product_markup", "delivery", "multi_store")
 TIER_BY = ("products", "base")
 TIER_MODES = ("whole", "progressive")
 IGV_MODES = ("added", "included", "none")
@@ -98,7 +100,7 @@ def default_config() -> dict[str, Any]:
         "service_fee": {
             "enabled": True,
             # Sobre que se calcula: productos, envio y/o recargo por locales.
-            "base": ["products"],
+            "base": ["products", "product_markup"],
             # Que monto elige el tramo: los productos o la misma base.
             "tier_by": "base",
             # whole: el porcentaje del tramo va sobre todo el monto (S/ 101 -> 8% de 101).
@@ -152,7 +154,8 @@ def default_config() -> dict[str, Any]:
             "group": "comision",
             "yape_directo": {"mode": "percent", "rate": float(settings.yape_directo_fee_rate), "fixed": 0.0},
             "izipay": {"mode": "cost", "rate": 0.0, "fixed": 0.0},
-            "culqi_yape": {"mode": "cost", "rate": 0.0, "fixed": 0.0},
+            # Culqi cobra minimo S/ 3.50: bajo este monto en productos se pierde.
+            "culqi_yape": {"mode": "cost", "rate": 0.0, "fixed": 0.0, "min_products": 25.0},
             "culqi_card": {"mode": "cost", "rate": 0.0, "fixed": 0.0},
         },
         "display": {
@@ -530,6 +533,26 @@ def fetch_history(limit: int = 50) -> list[dict[str, Any]]:
     ]
 
 
+def weather_surcharge() -> float:
+    """Lo que paga el cliente mientras el bono por lluvia o festividad esta activo:
+    el bono del repartidor mas S/ 0.50. Se enciende desde el panel (system_settings)."""
+    if not settings.supabase_url or not settings.supabase_service_role_key:
+        return 0.0
+    try:
+        resp = requests.get(
+            _sb_url("system_settings"),
+            headers=_sb_headers(),
+            params={"select": "value_json", "key": "eq.driver_bonus", "limit": "1"},
+            timeout=6,
+        )
+        rows = resp.json() if resp.status_code < 400 else []
+        bonus = (rows[0].get("value_json") or {}) if rows else {}
+        return round(float(bonus.get("amount") or 0) + 0.5, 2) if bonus.get("active") else 0.0
+    except Exception as exc:  # pragma: no cover - red
+        logger.warning("weather_surcharge_unavailable error=%s", exc)
+        return 0.0
+
+
 def pricing_breakdown(priced: dict[str, Any], version: int | None) -> dict[str, Any]:
     """Lo que se guarda en cada pedido para cuadrarlo despues: con que version se cobro y a quien va cada sol."""
     gw = priced.get("gateway") or {}
@@ -542,6 +565,7 @@ def pricing_breakdown(priced: dict[str, Any], version: int | None) -> dict[str, 
         "gateway": {"key": gw.get("key"), "mode": gw.get("mode"), "provider": gw.get("provider")},
         "gateway_cost": priced.get("gateway_cost"),
         "acme_net": priced.get("acme_net"),
+        "yape_culqi_allowed": priced.get("yape_culqi_allowed"),
     }
 
 
@@ -690,6 +714,8 @@ def validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
             "rate": _num(g.get("rate", 0), f"{name}: porcentaje", hi=0.5),
             "fixed": _num(g.get("fixed", 0), f"{name}: fijo"),
         }
+        if name == "culqi_yape":
+            gw[name]["min_products"] = _num(g.get("min_products", 25), f"{name}: compra minima")
 
     labels = ((c.get("display") or {}).get("labels") or {})
     c["display"] = {"labels": {
@@ -774,6 +800,8 @@ def gateway_for(payment_method: str) -> tuple[str, str]:
 
     if payment_method == METODO_YAPE_DIRECTO and yape_propio_configurado():
         return "yape_directo", "yape_propio"
+    if payment_method == "culqi":
+        return "culqi_card", payment_provider_for("culqi")
     method = "yape" if payment_method in ("yape", METODO_YAPE_DIRECTO) else "card"
     provider = payment_provider_for(method)
     if provider in ("izipay", "izipay_sdk"):
@@ -838,7 +866,9 @@ def gateway_fee(cfg: dict[str, Any], payment_method: str, amount: float) -> dict
         fee = _gross_up(amount, cost_rate, 0.0)
         return {"key": key, "fee": fee, "rate": cost_rate, "fixed": 0.0, "provider": provider,
                 "note": f"{labels[key]}: {cost_rate * 100:.2f}% del total.", "tax_amount": 0.0, "mode": mode}
-    res = calculate_payment_processing_fee(amount, "yape" if key == "culqi_yape" else "card")
+    res = calculate_payment_processing_fee(
+        amount, "yape" if key == "culqi_yape" else "culqi" if payment_method == "culqi" else "card"
+    )
     return {**res, "key": key, "mode": mode}
 
 
@@ -864,6 +894,7 @@ def compute_order_pricing(
     tip: float = 0.0,
     payment_method: str = "card",
     fulfillment_type: str = "delivery",
+    weather_fee: float = 0.0,
 ) -> dict[str, Any]:
     """Precio de un pedido con la configuracion dada.
 
@@ -882,6 +913,7 @@ def compute_order_pricing(
     exempt_products = 0.0
     markup = 0.0
     fee_base_products = 0.0
+    fee_base_markup = 0.0
     override_fee = 0.0
     merchant_exempt_products = 0.0
     for line in lines:
@@ -900,6 +932,7 @@ def compute_order_pricing(
             if rule and rule.get("markup_fixed_per_unit") is not None:
                 fixed = rule["markup_fixed_per_unit"]
             markup += amount * rate + qty * fixed
+        line_markup = 0.0 if is_exempt else amount * rate + qty * fixed
         if rule and rule.get("service_fee_exempt"):
             merchant_exempt_products += amount
             continue
@@ -908,6 +941,7 @@ def compute_order_pricing(
             continue
         if not is_exempt:
             fee_base_products += amount
+            fee_base_markup += line_markup
     products = round(products, 2)
     markup = round(markup, 2)
     # Pedido solo de categorias exentas: paga tarifa sobre todo (mantenimiento).
@@ -917,13 +951,21 @@ def compute_order_pricing(
     pickup = fulfillment_type == "pickup"
     delivery = 0.0 if pickup else round(max(0.0, float(delivery_fee)), 2)
     ms_amount, ms_rate = multi_store_surcharge(cfg, delivery, branch_count)
+    # Recargo por lluvia o festividad: va aparte del envio para que no entre en
+    # la comision del repartidor (que se calcula sobre orders.delivery_fee).
+    weather = 0.0 if pickup else round(max(0.0, float(weather_fee)), 2)
 
     # Tarifa de servicio
     service_fee = 0.0
     fee_base = 0.0
     fee_rate_label = 0.0
     if sf_cfg["enabled"]:
-        parts = {"products": fee_base_products, "delivery": delivery, "multi_store": ms_amount}
+        parts = {
+            "products": fee_base_products,
+            "product_markup": round(fee_base_markup, 2),
+            "delivery": delivery,
+            "multi_store": ms_amount,
+        }
         fee_base = round(sum(parts[b] for b in sf_cfg["base"]), 2)
         tier_amount = products if sf_cfg["tier_by"] == "products" else fee_base
         fee_rate_label = tier_rate(cfg, tier_amount)
@@ -942,8 +984,10 @@ def compute_order_pricing(
         "multi_store": ms_amount,
         "service_fee": service_fee,
         "product_markup": markup,
+        "weather": weather,
     }
-    applicable = {k: v for k, v in taxable.items() if igv_rate and igv_cfg["applies_to"].get(k) and v > 0}
+    applies = {**igv_cfg["applies_to"], "weather": igv_cfg["applies_to"].get("delivery")}
+    applicable = {k: v for k, v in taxable.items() if igv_rate and applies.get(k) and v > 0}
     taxable_sum = round(sum(applicable.values()), 2)
     if not applicable:
         igv_total = 0.0
@@ -961,8 +1005,19 @@ def compute_order_pricing(
     igv_on_top = igv_total if igv_added else 0.0
 
     tip = round(max(0.0, float(tip)), 2)
-    before_gateway = round(products + markup + delivery + ms_amount + service_fee + igv_on_top + tip, 2)
+    before_gateway = round(products + markup + delivery + ms_amount + weather + service_fee + igv_on_top + tip, 2)
     gw = gateway_fee(cfg, payment_method, before_gateway)
+    # Yape por Culqi solo desde cierto monto en productos (con la condicion y
+    # sin contar categorias exentas): su minimo de S/ 3.50 dejaria perdida.
+    sold = round(products - exempt_products + markup, 2)
+    # Dentro del checkout de Culqi el cliente puede elegir Yape: se anota si le toca.
+    yape_culqi_allowed = sold >= float(cfg["gateways"]["culqi_yape"].get("min_products") or 0)
+    min_products = float(cfg["gateways"][gw["key"]].get("min_products") or 0)
+    if min_products and sold < min_products:
+        raise ValueError(
+            f"Yape por Culqi esta disponible desde S/ {min_products:.2f} en productos. "
+            "Elige tarjeta para este pedido."
+        )
     gateway = round(float(gw["fee"]), 2)
     total = round(before_gateway + gateway, 2)
     gateway_cost = gateway_real_cost(gw["key"], total)
@@ -988,15 +1043,20 @@ def compute_order_pricing(
         for g in GROUPS
         if groups[g] > 0 or g == "producto"
     ]
+    if weather:
+        shown = round(weather + (igv_by["weather"] if igv_added else 0.0), 2)
+        client_groups.insert(-1 if groups["comision"] > 0 else len(client_groups),
+                             {"key": "lluvia", "label": "Recargo por lluvia o festividad", "amount": shown})
 
     acme_gateway_margin = round(gateway - gateway_cost, 2)
     igv_inside = 0.0 if igv_added else igv_total
-    acme_net = round(markup + delivery + ms_amount + service_fee + acme_gateway_margin - igv_inside, 2)
+    acme_net = round(markup + delivery + ms_amount + weather + service_fee + acme_gateway_margin - igv_inside, 2)
     concepts = [
         {"key": "products", "label": "Productos (precio del local)", "amount": products, "to": "Local", "group": "producto"},
         {"key": "product_markup", "label": "Condición en productos", "amount": markup, "to": "ACME", "group": cfg["product_markup"]["group"]},
         {"key": "delivery", "label": "Envío", "amount": delivery, "to": "ACME / moto", "group": cfg["delivery"]["group"]},
         {"key": "multi_store", "label": f"Recargo por locales ({ms_rate * 100:.0f}%)", "amount": ms_amount, "to": "ACME / moto", "group": cfg["multi_store"]["group"]},
+        {"key": "weather", "label": "Recargo por lluvia o festividad", "amount": weather, "to": "ACME / moto", "group": "envio"},
         {"key": "service_fee", "label": f"Tarifa de servicio ({fee_rate_label * 100:g}% de S/ {fee_base:.2f})", "amount": service_fee, "to": "ACME", "group": sf_cfg["group"]},
         {"key": "igv", "label": f"IGV {igv_rate * 100:g}% ({'encima' if igv_added else 'incluido' if igv_total else 'no aplica'})", "amount": igv_total, "to": "SUNAT", "group": None, "added": igv_added},
         {"key": "tip", "label": "Propina", "amount": tip, "to": "Repartidor", "group": None},
@@ -1017,6 +1077,8 @@ def compute_order_pricing(
         "delivery_fee": delivery,
         "multi_store_surcharge": ms_amount,
         "multi_store_rate": ms_rate,
+        "weather_fee": weather,
+        "yape_culqi_allowed": yape_culqi_allowed,
         "service_fee": service_fee,
         "service_fee_base": fee_base,
         "service_fee_rate": fee_rate_label,

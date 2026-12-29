@@ -111,7 +111,7 @@ class CourierPaymentOrderRequest(BaseModel):
     # "card", "yape" o "yape_directo". Con "yape" el pago va por Culqi aunque
     # la pasarela activa sea Izipay, mientras Izipay no tenga Yape en la tienda.
     # "yape_directo" (solo la web) va por la pasarela Yape propia, sin comision.
-    payment_method: Optional[Literal["card", "yape", "yape_directo"]] = None
+    payment_method: Optional[Literal["card", "yape", "yape_directo", "culqi"]] = None
     # Con Yape directo: a nombre de quien esta el Yape del cliente.
     nombre_pagador_yape: Optional[str] = Field(default=None, max_length=120)
 
@@ -424,7 +424,7 @@ class CourierTipOrderRequest(BaseModel):
     # Propina para el repartidor, en soles (sin la comision del medio de pago).
     monto: float = Field(..., gt=0, le=100)
     # "card" y "yape" van por Culqi; "yape_directo" por la pasarela Yape propia.
-    payment_method: Literal["card", "yape", "yape_directo"]
+    payment_method: Literal["card", "yape", "yape_directo", "culqi"]
     email_cliente: Optional[EmailStr] = None
     nombre_cliente: Optional[str] = None
     telefono_cliente: Optional[str] = None

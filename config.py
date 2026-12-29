@@ -242,6 +242,12 @@ def payment_provider_for(method: str | None) -> str:
     Yape va por Culqi cuando la pasarela activa es el formulario de Izipay,
     que en esta tienda solo tiene contrato de tarjetas.
     """
+    # "culqi": el boton unico de la app, que abre el checkout de Culqi y ahi el
+    # cliente elige tarjeta, Yape u otro, sea cual sea la pasarela activa.
+    if method == "culqi":
+        if not culqi_configured():
+            raise ValueError("El pago con Culqi no esta disponible por ahora.")
+        return "culqi"
     provider = active_payment_provider()
     if method == "yape" and provider == "izipay":
         if not culqi_configured():

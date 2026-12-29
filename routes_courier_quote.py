@@ -16,6 +16,7 @@ from services_courier_quote import (
 from services_courier_tariffs import calculate_courier_tariff, detect_huancavelica_coverage
 from services_pricing import (
     compute_order_pricing,
+    weather_surcharge,
     exempt_category_names,
     load_pricing_config_with_version,
     multi_store_surcharge,
@@ -236,6 +237,7 @@ def create_courier_quote(
                 tip=float(payload.tip_amount),
                 payment_method=payload.payment_method,
                 fulfillment_type=payload.fulfillment_type,
+                weather_fee=weather_surcharge(),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -244,9 +246,10 @@ def create_courier_quote(
         multi_store_surcharge_amount = priced["multi_store_surcharge"]
         multi_store_rate = priced["multi_store_rate"]
         delivery_fee = round(priced["delivery_fee"] + multi_store_surcharge_amount, 2)
-        # La condicion en productos es de ACME: en los campos de siempre viaja
-        # dentro de service_fee (subtotal sigue siendo lo que recibe el local).
-        service_fee = round(priced["service_fee"] + priced["product_markup"], 2)
+        # La condicion en productos es de ACME y el recargo por lluvia no es envio:
+        # en los campos de siempre viajan dentro de service_fee (subtotal sigue
+        # siendo lo que recibe el local).
+        service_fee = round(priced["service_fee"] + priced["product_markup"] + priced["weather_fee"], 2)
         service_fee_base = priced["service_fee_base"]
         service_fee_rate = min(9.9999, round(priced["service_fee_rate"], 4)) if priced["service_fee"] > 0 else 0.0
         tip_amount = priced["tip"]
