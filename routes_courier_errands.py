@@ -28,6 +28,7 @@ from services_pricing import (
     pricing_breakdown,
     tariff_config,
 )
+from services_yape_propio import YapePropioError, exigir_receptor_vivo
 from services_supabase_auth import SupabaseAuthError, verify_supabase_user
 
 router = APIRouter(prefix="/api/courier/errands", tags=["courier-errands"])
@@ -156,6 +157,8 @@ def create_errand_order(payload: CourierErrandOrderRequest, authorization: str |
                 raise HTTPException(status_code=422, detail="La direccion cambio. Vuelve a cotizar el recojo.")
             data[key] = errand[key]
 
+        exigir_receptor_vivo(quote.get("payment_method"))
+
         result = orders.create_order_from_quote(
             quote=quote,
             delivery_data={
@@ -188,6 +191,9 @@ def create_errand_order(payload: CourierErrandOrderRequest, authorization: str |
             customer_id=customer_id,
             bearer_token=token,
         )
+    except YapePropioError as exc:
+        logger.warning("errand_order_sin_receptor_yape customer=%s quote=%s", customer_id, payload.quote_id)
+        raise HTTPException(status_code=exc.status_code, detail=exc.mensaje) from exc
     except SupabaseOrderError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

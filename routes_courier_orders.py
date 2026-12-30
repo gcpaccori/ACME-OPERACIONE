@@ -7,6 +7,7 @@ from fastapi import APIRouter, Header, HTTPException
 from models import CourierCreateOrderRequest, CourierCreateOrderResponse
 from services_courier_errands import ERRAND_BRANCH_ID
 from services_courier_orders import SupabaseOrderError, SupabaseOrderService
+from services_yape_propio import YapePropioError, exigir_receptor_vivo
 from services_supabase_auth import SupabaseAuthError, verify_supabase_user
 from services_pagos_pausa import estado as estado_pagos, exigir_pagos_activos
 
@@ -64,6 +65,8 @@ def create_courier_order(
         if (quote.get("pricing_breakdown") or {}).get("errand") or str(quote.get("branch_id")) == ERRAND_BRANCH_ID:
             raise HTTPException(status_code=422, detail="Esta cotizacion es de un recojo.")
 
+        exigir_receptor_vivo(quote.get("payment_method"))
+
         # Construir datos de entrega
         addr_data: dict | None = None
         if payload.address:
@@ -109,6 +112,9 @@ def create_courier_order(
 
     except HTTPException:
         raise
+    except YapePropioError as exc:
+        logger.warning("courier_order_sin_receptor_yape customer=%s quote=%s", customer_id, payload.quote_id)
+        raise HTTPException(status_code=exc.status_code, detail=exc.mensaje) from exc
     except SupabaseOrderError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
