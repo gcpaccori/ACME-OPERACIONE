@@ -353,3 +353,39 @@ def test_reclamo_valida_el_codigo_y_no_consulta_si_ya_esta_pagado(monkeypatch):
     ver = cliente.get("/api/courier/payments/yape-propio/reclamo", params={"order_id": ORDER_ID},
                       headers={"Authorization": "Bearer t"})
     assert ver.json()["estado"] == "pagada"
+
+
+@pytest.mark.parametrize("metodo,estado,http,creados", [
+    ("yape_directo", {"receptor_vivo": True}, 200, 1),
+    ("yape_directo", {"receptor_vivo": False}, 503, 0),
+    ("yape_directo", None, 503, 0),  # el servidor de Yape no responde
+    ("card", {"receptor_vivo": False}, 200, 1),
+])
+def test_sin_celular_receptor_no_se_crea_el_pedido(monkeypatch, metodo, estado, http, creados):
+    import routes_courier_orders as rutas
+
+    pedidos = []
+
+    class Ordenes:
+        def get_active_quote(self, *_):
+            return {"id": "q", "branch_id": "b", "payment_method": metodo, "pricing_breakdown": {}}
+
+        def create_order_from_quote(self, **_):
+            pedidos.append(1)
+            return {"order_id": ORDER_ID, "order_code": "1", "total": 15.4}
+
+    def llamar(*_, **__):
+        if estado is None:
+            raise services_yape_propio.YapePropioError(502, "sin conexion")
+        return estado
+
+    monkeypatch.setattr(rutas, "exigir_pagos_activos", lambda: None)
+    monkeypatch.setattr(rutas, "verify_supabase_user", lambda _: "user-1")
+    monkeypatch.setattr(rutas, "SupabaseOrderService", Ordenes)
+    monkeypatch.setattr(services_yape_propio, "_llamar", llamar)
+    res = TestClient(app).post("/api/courier/orders", headers={"Authorization": "Bearer t"},
+                               json={"quote_id": "q", "fulfillment_type": "pickup"})
+    assert res.status_code == http, res.text
+    assert len(pedidos) == creados
+    if http == 503:
+        assert "otra forma de pago" in res.json()["detail"]

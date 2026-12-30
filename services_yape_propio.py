@@ -14,7 +14,7 @@ from typing import Any
 
 import requests
 
-from config import settings
+from config import METODO_YAPE_DIRECTO, settings, yape_propio_configurado
 
 # Un aviso firmado vale unos minutos, para que no se pueda reenviar despues.
 MAX_DESFASE_SEGUNDOS = 300
@@ -67,6 +67,22 @@ def _llamar(metodo: str, ruta: str, **kwargs) -> dict[str, Any]:
         return resp.json()
     raise YapePropioError(502 if resp.status_code >= 500 else resp.status_code,
                           "No se pudo consultar el reclamo de tu pago con Yape.")
+
+
+def exigir_receptor_vivo(metodo: str | None) -> None:
+    """Antes de crear el pedido: con Yape directo, el celular que recibe los yapeos debe estar conectado.
+
+    Si no, el pedido quedaria sin poder pagarse, porque ya no puede cambiar de medio de pago.
+    """
+    if metodo != METODO_YAPE_DIRECTO or not yape_propio_configurado():
+        return
+    mensaje = "Yape directo no esta disponible en este momento. Elige otra forma de pago."
+    try:
+        estado = _llamar("GET", "/v1/estado")
+    except (YapePropioError, ValueError) as exc:
+        raise YapePropioError(503, mensaje, "receptor_fuera_de_linea") from exc
+    if not estado.get("receptor_vivo"):
+        raise YapePropioError(503, mensaje, "receptor_fuera_de_linea")
 
 
 def ver_sesion(sesion_id: str) -> dict[str, Any]:
