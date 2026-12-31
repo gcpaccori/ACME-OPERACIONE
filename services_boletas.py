@@ -43,7 +43,8 @@ YA_REGISTRADA = (1032, 1033)
 CONCEPTOS_ACME: dict[str, tuple[str, str]] = {
     "delivery": ("DELIVERY-FEE", "Servicio logístico de envío"),
     "multi_store": ("MULTI-STORE-FEE", "Recargo por pedido de varios locales"),
-    "product_markup": ("SERVICE-MARKUP", "Servicio de gestión de compra"),
+    # No sale en su propia linea: se suma a la tarifa de servicio (ver lineas_acme).
+    "product_markup": ("SERVICE-FEE", "Tarifa de servicio"),
     "weather": ("WEATHER-FEE", "Recargo por lluvia o festividad"),
     "service_fee": ("SERVICE-FEE", "Tarifa de servicio"),
     "gateway": ("PAYMENT-FEE", "Comisión por medio de pago"),
@@ -140,6 +141,10 @@ def lineas_acme(breakdown: dict[str, Any], igv_rate: float = 0.18) -> list[dict[
     Cada linea lleva lo que el cliente pago por ese concepto, con IGV
     incluido. En cobros con IGV "encima" el IGV se reparte entre los
     conceptos que lo llevan, igual que en services_pricing.
+
+    La condicion en productos (product_markup) es ingreso de ACME y el cliente
+    la pago dentro del precio del producto, asi que tiene que estar en la
+    boleta, pero sin linea propia: va sumada a la tarifa de servicio.
     """
     concepts = {c.get("key"): float(c.get("amount") or 0) for c in breakdown.get("concepts") or []}
     igv_total = _r2(concepts.get("igv", 0.0))
@@ -160,8 +165,12 @@ def lineas_acme(breakdown: dict[str, Any], igv_rate: float = 0.18) -> list[dict[
             for k in gravados:
                 brutos[k] = brutos[k] + reparto[k]
 
+    condicion = brutos.pop("product_markup", 0.0)
+    if condicion > 0:
+        brutos["service_fee"] = brutos.get("service_fee", 0.0) + condicion
+
     lineas = []
-    for k in acme_keys:
+    for k in (k for k in CONCEPTOS_ACME if k in brutos):
         precio = _r2(brutos[k])
         if precio <= 0:
             continue
