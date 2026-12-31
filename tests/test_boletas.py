@@ -47,6 +47,32 @@ def test_lineas_con_igv_incluido():
     assert {l["key"]: l["precio"] for l in lineas} == {"delivery": 4, "service_fee": 3.6, "gateway": 1.2}
 
 
+def test_condicion_en_productos_va_dentro_de_la_tarifa_de_servicio():
+    # Los montos de la boleta B001-9.
+    conceptos = [
+        {"key": "products", "amount": 8}, {"key": "product_markup", "amount": 1.2},
+        {"key": "delivery", "amount": 6}, {"key": "weather", "amount": 3.5},
+        {"key": "service_fee", "amount": 0.2}, {"key": "igv", "amount": 1.66},
+    ]
+    lineas = sb.lineas_acme({"total": 18.9, "concepts": conceptos})
+    assert [(l["codigo"], l["precio"]) for l in lineas] == [
+        ("DELIVERY-FEE", 6), ("WEATHER-FEE", 3.5), ("SERVICE-FEE", 1.4)]
+    # Mismo total, base e IGV que con la linea separada.
+    assert round(sum(l["precio"] for l in lineas), 2) == 10.9
+    assert round(sum(l["valor"] for l in lineas), 2) == 9.24
+    assert round(sum(l["igv"] for l in lineas), 2) == 1.66
+
+
+def test_condicion_sin_tarifa_de_servicio_y_con_igv_encima():
+    conceptos = [
+        {"key": "products", "amount": 10}, {"key": "product_markup", "amount": 1.5},
+        {"key": "delivery", "amount": 6}, {"key": "igv", "amount": 1.35},
+    ]
+    lineas = sb.lineas_acme({"total": 18.85, "concepts": conceptos})
+    assert [l["descripcion"] for l in lineas] == ["Servicio logístico de envío", "Tarifa de servicio"]
+    assert round(sum(l["precio"] for l in lineas), 2) == 8.85
+
+
 def test_cliente_con_y_sin_dni():
     assert sb._cliente({"dni": "12345678", "full_name": "Ana  Rojas", "email": "a@x.pe"})["tipo"] == "1"
     c = sb._cliente({"full_name": "", "email": "b@x.pe"})
