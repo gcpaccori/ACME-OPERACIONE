@@ -8,6 +8,7 @@ import logging
 import requests
 
 from services_courier_quote import calculate_multi_store_surcharge
+from services_facturas import FacturaError, guardar_datos
 from config import settings
 
 logger = logging.getLogger(__name__)
@@ -292,6 +293,13 @@ class SupabaseOrderService:
             order_rows = insert_order(order_payload)
         created_order = order_rows[0] if order_rows else order_payload
         initial_status = str(created_order.get("status") or order_payload["status"])
+
+        # Antes de marcar la cotizacion como usada: si falla, el cliente puede reintentar.
+        if delivery_data.get("factura"):
+            try:
+                guardar_datos(order_id, delivery_data["factura"])
+            except FacturaError as exc:
+                raise SupabaseOrderError(str(exc)) from exc
 
         order_ids_by_branch: dict[str, str] = {branch_id: order_id}
         extra_branch_ids = [bid for bid in items_by_branch if bid != branch_id]

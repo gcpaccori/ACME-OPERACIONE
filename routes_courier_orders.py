@@ -6,6 +6,7 @@ from fastapi import APIRouter, Header, HTTPException
 
 from models import CourierCreateOrderRequest, CourierCreateOrderResponse
 from services_courier_errands import ERRAND_BRANCH_ID
+from services_facturas import FacturaError, facturas_disponibles, revisar_pedido_de_factura
 from services_courier_orders import SupabaseOrderError, SupabaseOrderService
 from services_yape_propio import YapePropioError, exigir_receptor_vivo
 from services_supabase_auth import SupabaseAuthError, verify_supabase_user
@@ -18,7 +19,7 @@ logger = logging.getLogger(__name__)
 @router.get("/checkout-status")
 def checkout_status():
     """Publico: dice si el boton Pagar esta activo o pausado desde el admin."""
-    return estado_pagos()
+    return {**estado_pagos(), "facturas": facturas_disponibles()}
 
 
 def _extract_bearer(authorization: str | None) -> str | None:
@@ -48,6 +49,11 @@ def create_courier_order(
         customer_id = verify_supabase_user(token)
     except SupabaseAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    try:
+        factura = revisar_pedido_de_factura(payload.factura)
+    except FacturaError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     supabase = SupabaseOrderService()
 
@@ -88,6 +94,7 @@ def create_courier_order(
             "recipient_name": payload.recipient_name,
             "recipient_phone": payload.recipient_phone,
             "address": addr_data,
+            "factura": factura,
         }
 
         # Crear el pedido

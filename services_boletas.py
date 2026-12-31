@@ -30,6 +30,7 @@ import requests
 import services_sunat as sunat
 from config import settings
 from services_boletas_config import cargar_config
+from services_facturas import FacturaError, datos_de_pedido, guardar_datos, validar_datos
 
 logger = logging.getLogger(__name__)
 
@@ -114,11 +115,11 @@ def _sb_patch(table: str, params: dict[str, str], data: dict[str, Any]) -> None:
         raise BoletaError(f"Supabase {table}: {resp.text[:300]}")
 
 
-def _reservar(order_id: str) -> dict[str, Any]:
+def _reservar(order_id: str, serie: str) -> dict[str, Any]:
     resp = requests.post(
         _rest("rpc/reservar_boleta"),
         headers=_headers(),
-        json={"p_order_id": order_id, "p_serie": cargar_config()["serie"]},
+        json={"p_order_id": order_id, "p_serie": serie},
         timeout=10,
     )
     if resp.status_code >= 400:
@@ -190,6 +191,15 @@ def _cliente(profile: dict[str, Any] | None) -> dict[str, str]:
         return {"tipo": "1", "numero": dni, "nombre": nombre or "CLIENTE", "email": email}
     # Sin DNI: "varios" (ventas menores a S/ 700, que es el caso de ACME).
     return {"tipo": "0", "numero": "-", "nombre": nombre or "CLIENTES VARIOS", "email": email}
+
+
+def _cliente_factura(datos: dict[str, Any], profile: dict[str, Any] | None) -> dict[str, str]:
+    return {"tipo": "6", "numero": datos["ruc"], "nombre": datos["razon_social"],
+            "direccion": datos.get("direccion") or "", "email": str((profile or {}).get("email") or "").strip()}
+
+
+def es_factura(boleta: dict[str, Any]) -> bool:
+    return sunat.tipo_de_serie(boleta.get("serie") or "") == "01"
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +298,16 @@ def emisor_de_xml(xml_firmado: str | None) -> sunat.Emisor:
         return actual
 
 
+def _direccion_cliente(xml_firmado: str | None) -> str:
+    if not xml_firmado:
+        return ""
+    from lxml import etree
+
+    ruta = "/".join(sunat.CAC + t for t in (
+        "AccountingCustomerParty", "Party", "PartyLegalEntity", "RegistrationAddress", "AddressLine"))
+    return etree.fromstring(xml_firmado.encode("utf-8")).findtext(f"{ruta}/{sunat.CBC}Line") or ""
+
+
 def pdf_de_boleta(boleta: dict[str, Any]) -> tuple[str, bytes]:
     """(nombre de archivo sin extension, PDF) de una boleta ya firmada."""
     from services_boleta_pdf import generar_pdf
@@ -299,7 +319,8 @@ def pdf_de_boleta(boleta: dict[str, Any]) -> tuple[str, bytes]:
     pdf = generar_pdf(
         emisor={"ruc": em.ruc, "razon_social": em.razon_social, "nombre_comercial": em.nombre_comercial, "direccion": em.direccion},
         serie=serie, numero=numero, fecha=fecha,
-        cliente={"tipo": boleta["customer_doc_type"], "numero": boleta["customer_doc_number"], "nombre": boleta["customer_name"]},
+        cliente={"tipo": boleta["customer_doc_type"], "numero": boleta["customer_doc_number"], "nombre": boleta["customer_name"],
+                 "direccion": _direccion_cliente(boleta.get("xml_firmado"))},
         lineas=boleta["items"], gravada=float(boleta["total_gravada"]), igv=float(boleta["total_igv"]), total=float(boleta["total"]),
         letras=sunat.monto_en_letras(float(boleta["total"])),
         qr=sunat.texto_qr(em.ruc, serie, numero, float(boleta["total_igv"]), float(boleta["total"]), fecha_iso,
@@ -385,23 +406,26 @@ def _enviar_correo(boleta: dict[str, Any], para: str | None = None) -> dict[str,
         pago_txt = f"Pagaste con {pasarela}{ref_txt}.\n\n"
         ref_html = f" (referencia <code>{html_escape(referencia)}</code>)" if referencia else ""
         pago_html = f"<p>Pagaste con <b>{html_escape(pasarela)}</b>{ref_html}.</p>"
+    tipo = "factura" if es_factura(boleta) else "boleta"
+    # La razon social la escribe el comprador: se escapa en el HTML.
+    nombre_html = html_escape(str(boleta["customer_name"] or ""))
     texto = (
         f"Hola {boleta['customer_name']},\n\nGracias por tu compra en {em.nombre_comercial}. "
-        f"Te enviamos tu boleta electrónica {serie}-{numero} por S/ {total:.2f} "
-        "(envío, tarifa de servicio y comisión de pago). La boleta de los productos la emite el local.\n\n"
+        f"Te enviamos tu {tipo} electrónica {serie}-{numero} por S/ {total:.2f} "
+        "(envío, tarifa de servicio y comisión de pago). El comprobante de los productos lo emite el local.\n\n"
         f"{pago_txt}"
         f"{em.razon_social} - RUC {em.ruc}"
     )
     html = (
-        f"<p>Hola {boleta['customer_name']},</p><p>Gracias por tu compra en <b>{em.nombre_comercial}</b>. "
-        f"Adjuntamos tu boleta electrónica <b>{serie}-{numero}</b> por <b>S/ {total:.2f}</b> "
-        "(envío, tarifa de servicio y comisión de pago). La boleta de los productos la emite el local.</p>"
+        f"<p>Hola {nombre_html},</p><p>Gracias por tu compra en <b>{em.nombre_comercial}</b>. "
+        f"Adjuntamos tu {tipo} electrónica <b>{serie}-{numero}</b> por <b>S/ {total:.2f}</b> "
+        "(envío, tarifa de servicio y comisión de pago). El comprobante de los productos lo emite el local.</p>"
         f"{pago_html}"
         f"<p style='color:#666;font-size:12px'>{em.razon_social} · RUC {em.ruc}</p>"
     )
     try:
         enviar_correo(
-            destino, f"Tu boleta electrónica {serie}-{numero} - {em.nombre_comercial}", texto, html,
+            destino, f"Tu {tipo} electrónica {serie}-{numero} - {em.nombre_comercial}", texto, html,
             [(f"{nombre}.pdf", pdf, "application/pdf"), (f"{nombre}.xml", boleta["xml_firmado"].encode("utf-8"), "application/xml")],
             remitente=c.get("correo_remitente") or None, responder_a=c.get("correo_responder_a") or None,
         )
@@ -439,7 +463,8 @@ def emitir_boleta(order_id: str, sin_esperar_entrega: bool = False) -> dict[str,
         return None
 
     order_id = str(order["id"])
-    boleta = _reservar(order_id)
+    factura = datos_de_pedido(order_id)
+    boleta = _reservar(order_id, cargar_config()["serie_factura" if factura else "serie"])
     if boleta.get("status") in ("anulada", "rechazada"):
         return boleta
     cambios: dict[str, Any] = {}
@@ -451,7 +476,12 @@ def emitir_boleta(order_id: str, sin_esperar_entrega: bool = False) -> dict[str,
         if not boleta.get("xml_firmado"):
             profiles = _sb_get("profiles", {"select": "full_name,email,dni", "user_id": f"eq.{order.get('customer_id')}", "limit": "1"}) \
                 if order.get("customer_id") else []
-            cambios.update(_firmar(boleta, lineas, _cliente(profiles[0] if profiles else None), igv_rate))
+            perfil = profiles[0] if profiles else None
+            if es_factura(boleta) and not factura:
+                raise BoletaError("La factura no tiene RUC guardado.")
+            # Manda la serie ya reservada: un numero de boleta nunca sale con datos de factura.
+            cliente = _cliente_factura(factura, perfil) if es_factura(boleta) else _cliente(perfil)
+            cambios.update(_firmar(boleta, lineas, cliente, igv_rate))
             boleta = {**boleta, **cambios}
         url, usuario, clave = _credenciales_sunat()
         nombre = sunat.nombre_archivo(emisor().ruc, boleta["serie"], int(boleta["numero"]))
@@ -658,6 +688,41 @@ def boleta_de_prueba(para: str) -> dict[str, Any]:
 # Admin
 # ---------------------------------------------------------------------------
 
+def pedir_factura(pedido: str, ruc: str, razon_social: str, direccion: str | None = None) -> dict[str, Any]:
+    """El admin le pone RUC a un pedido (id o numero de pedido) que todavia no tiene
+    comprobante. No emite: devuelve {order_id, lista} y `lista` dice si ya toca emitir."""
+    try:
+        datos = validar_datos(ruc, razon_social, direccion)
+    except FacturaError as exc:
+        raise BoletaError(str(exc)) from exc
+    pedido = (pedido or "").strip().lstrip("#")
+    if re.fullmatch(r"[0-9]{1,12}", pedido):
+        filas = _sb_get("orders", {"select": "id", "order_code": f"eq.{pedido}", "limit": "1"})
+        order = _pedido_con_desglose(str(filas[0]["id"])) if filas else None
+    elif re.fullmatch(r"[0-9a-fA-F-]{36}", pedido):
+        order = _pedido_con_desglose(pedido)
+    else:
+        raise BoletaError("Escribe el numero del pedido.")
+    if not order:
+        raise BoletaError("No existe ese pedido.")
+    if pedido_cancelado(order):
+        raise BoletaError("El pedido esta cancelado o reembolsado: no lleva factura.")
+    if not (order.get("pricing_breakdown") or {}).get("concepts"):
+        raise BoletaError("Este pedido no tiene desglose de cobro, no se puede facturar.")
+    order_id = str(order["id"])
+    previa = _sb_get("boletas", {"select": "serie,numero", "order_id": f"eq.{order_id}", "limit": "1"})
+    if previa:
+        raise BoletaError(f"El pedido ya tiene el comprobante {previa[0]['serie']}-{previa[0]['numero']}; "
+                          "no se puede cambiar por una factura desde aqui.")
+    try:
+        guardar_datos(order_id, datos)
+    except FacturaError as exc:
+        raise BoletaError(str(exc)) from exc
+    lista = str(order.get("payment_status") or "") == "paid" and (
+        cargar_config().get("momento") == "pago" or pedido_entregado(order))
+    return {"order_id": order_id, "lista": lista}
+
+
 COLUMNAS_LISTA = (
     "id,order_id,serie,numero,status,issue_date,total,total_gravada,total_igv,customer_name,"
     "customer_doc_type,customer_doc_number,customer_email,sunat_code,sunat_description,error,"
@@ -672,7 +737,7 @@ def listar_boletas(estado: str | None = None, buscar: str | None = None, limite:
         params["status"] = f"eq.{estado}"
     q = (buscar or "").strip()
     if q:
-        m = re.fullmatch(r"(B[A-Z0-9]{3})-?0*(\d+)", q.upper())
+        m = re.fullmatch(r"([BF][A-Z0-9]{3})-?0*(\d+)", q.upper())
         if m:
             params["serie"] = f"eq.{m.group(1)}"
             params["numero"] = f"eq.{int(m.group(2))}"

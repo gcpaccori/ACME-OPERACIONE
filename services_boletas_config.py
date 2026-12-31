@@ -40,6 +40,9 @@ def _por_defecto() -> dict[str, Any]:
         "activas": bool(settings.boletas_activas),
         "ambiente": settings.sunat_ambiente if settings.sunat_ambiente in ("beta", "produccion") else "beta",
         "serie": settings.boleta_serie or "B001",
+        # Facturas: el cliente puede pedirla con su RUC al comprar.
+        "facturas_activas": False,
+        "serie_factura": "F001",
         "desde": settings.boletas_desde.strip() or None,
         "momento": settings.boletas_momento if settings.boletas_momento in MOMENTOS else "entrega",
         "ruc": settings.sunat_ruc,
@@ -137,6 +140,12 @@ def validar(cambios: dict[str, Any]) -> dict[str, Any]:
         limpio["serie"] = str(limpio["serie"] or "").upper()
         if not re.fullmatch(r"B[A-Z0-9]{3}", limpio["serie"]):
             raise ConfigError("La serie de boletas es B y 3 letras o numeros, por ejemplo B001.")
+    if "facturas_activas" in limpio:
+        limpio["facturas_activas"] = bool(limpio["facturas_activas"])
+    if "serie_factura" in limpio:
+        limpio["serie_factura"] = str(limpio["serie_factura"] or "").upper()
+        if not re.fullmatch(r"F[A-Z0-9]{3}", limpio["serie_factura"]):
+            raise ConfigError("La serie de facturas es F y 3 letras o numeros, por ejemplo F001.")
     if "ruc" in limpio and not re.fullmatch(r"(10|15|17|20)\d{9}", str(limpio["ruc"] or "")):
         raise ConfigError("El RUC debe tener 11 digitos.")
     if "ubigeo" in limpio and limpio["ubigeo"] and not re.fullmatch(r"\d{6}", str(limpio["ubigeo"])):
@@ -168,6 +177,8 @@ def guardar_config(cambios: dict[str, Any], user_id: str) -> dict[str, Any]:
     if resp.status_code >= 400:
         if "boletas_config" in resp.text and ("does not exist" in resp.text or "PGRST205" in resp.text):
             raise ConfigError("Falta crear la tabla boletas_config: corre la migracion de boletas en Supabase.")
+        if "facturas_activas" in resp.text or "serie_factura" in resp.text:
+            raise ConfigError("Falta correr la migracion de facturas en Supabase.")
         raise ConfigError(f"No se pudo guardar: {resp.text[:300]}")
     limpiar_cache()
     return cargar_config(forzar=True)

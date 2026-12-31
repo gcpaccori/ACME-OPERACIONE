@@ -19,6 +19,7 @@ from services_courier_errands import (
     errand_notes,
     normalize_phone,
 )
+from services_facturas import revisar_pedido_de_factura
 from services_courier_orders import SupabaseOrderError, SupabaseOrderService
 from services_courier_quote import SupabaseQuoteError, SupabaseQuoteService, calculate_road_distance_km
 from services_pagos_pausa import exigir_pagos_activos
@@ -142,7 +143,8 @@ def create_errand_order(payload: CourierErrandOrderRequest, authorization: str |
     try:
         data["sender_phone"] = normalize_phone(data["sender_phone"])
         data["recipient_phone"] = normalize_phone(data["recipient_phone"])
-    except ValueError as exc:
+        factura = revisar_pedido_de_factura(payload.factura)
+    except ValueError as exc:  # FacturaError tambien es ValueError
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     orders = SupabaseOrderService()
@@ -166,6 +168,7 @@ def create_errand_order(payload: CourierErrandOrderRequest, authorization: str |
                 "special_instructions": errand_notes(data),
                 "recipient_name": data["recipient_name"],
                 "recipient_phone": data["recipient_phone"],
+                "factura": factura,
                 # Va en la misma fila de entrega: sin esto el repartidor
                 # seria enviado a la sucursal y no al punto de recojo.
                 "extra_detail": {

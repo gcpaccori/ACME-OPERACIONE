@@ -22,6 +22,8 @@ def generar_pdf(*, emisor: dict[str, str], serie: str, numero: int, fecha: str, 
                 lineas: list[dict[str, Any]], gravada: float, igv: float, total: float, letras: str,
                 qr: str, hash_: str, observaciones: str = "") -> bytes:
     buf = io.BytesIO()
+    factura = serie.upper().startswith("F")
+    titulo = "FACTURA ELECTRÓNICA" if factura else "BOLETA ELECTRÓNICA"
     c = canvas.Canvas(buf, pagesize=A4)
     w, h = A4
     x0, x1 = 30, w - 30
@@ -36,7 +38,7 @@ def generar_pdf(*, emisor: dict[str, str], serie: str, numero: int, fecha: str, 
     c.roundRect(w - 230, h - 115, 200, 80, 6)
     c.setFont("Helvetica-Bold", 12)
     c.drawCentredString(w - 130, h - 55, f"R.U.C. N° {emisor['ruc']}")
-    c.drawCentredString(w - 130, h - 77, "BOLETA ELECTRÓNICA")
+    c.drawCentredString(w - 130, h - 77, titulo)
     c.drawCentredString(w - 130, h - 99, f"N° {serie}-{numero}")
 
     # Cliente
@@ -48,11 +50,18 @@ def generar_pdf(*, emisor: dict[str, str], serie: str, numero: int, fecha: str, 
     c.drawString(x0 + 6, y + 4, "INFORMACIÓN DEL CLIENTE")
     c.setFillColor(black)
     c.setFont("Helvetica", 9)
-    doc = "-" if cliente["tipo"] in ("0", "-") else f"DNI {cliente['numero']}"
-    c.drawString(x0 + 6, y - 16, f"Señor(es): {cliente['nombre']}")
+    doc = "-" if cliente["tipo"] in ("0", "-") else f"{'RUC' if cliente['tipo'] == '6' else 'DNI'} {cliente['numero']}"
+    # Una razon social larga ocupa todo el ancho; la fecha y la moneda bajan una linea.
+    baja = 14 if factura else 0
+    c.drawString(x0 + 6, y - 16, f"Señor(es): {cliente['nombre'][:95]}")
     c.drawString(x0 + 6, y - 30, f"Documento: {doc}")
-    c.drawString(x0 + 300, y - 16, f"Fecha de emisión: {fecha}")
-    c.drawString(x0 + 300, y - 30, "Moneda: SOLES")
+    c.drawString(x0 + 300, y - 16 - baja, f"Fecha de emisión: {fecha}")
+    c.drawString(x0 + 300, y - 30 - baja, "Moneda: SOLES")
+    if factura:
+        c.drawString(x0 + 6, y - 44, "Forma de pago: Contado")
+        if cliente.get("direccion"):
+            c.drawString(x0 + 6, y - 58, f"Dirección: {cliente['direccion'][:95]}")
+        y -= 28
 
     # Detalle
     y -= 60
@@ -102,7 +111,7 @@ def generar_pdf(*, emisor: dict[str, str], serie: str, numero: int, fecha: str, 
     renderPDF.draw(d, c, x0 + 205, ty - 90)
     c.setFont("Helvetica", 7.5)
     c.drawString(x0, ty - 10, "Representación impresa de la")
-    c.drawString(x0, ty - 20, "BOLETA ELECTRÓNICA.")
+    c.drawString(x0, ty - 20, f"{titulo}.")
     c.drawString(x0, ty - 30, "Consúltala en www.sunat.gob.pe")
     c.drawString(x0, ty - 44, "Hash:")
     c.drawString(x0, ty - 54, hash_[:24])
