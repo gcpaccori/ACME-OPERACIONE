@@ -134,7 +134,7 @@ def fake(monkeypatch):
     db = {
         "order": {"id": "11111111-aaaa", "customer_id": "u1", "payment_status": "paid", "igv_rate": 0.18,
                   "pricing_breakdown": breakdown_encima(), "order_group_id": None, "status": "delivered"},
-        "grupo": None,
+        "grupo": None, "factura": [],
         "payments": [{"id": "p1", "provider": "culqi", "status": "paid", "external_reference": "chr_live_x"}],
         "transacciones": [{"provider_transaction_id": "chr_live_x", "response_json": {"reference_code": "000584526530"}}],
         "boleta": None, "sunat": [], "correos": [], "config": [], "sunat_resp": {"estado": "aceptada", "codigo": 0, "descripcion": "ok", "notas": [], "cdr_b64": "Q0RS"},
@@ -156,9 +156,14 @@ def fake(monkeypatch):
             return Resp(200, db["config"])
         if table == "payment_transactions":
             return Resp(200, db["transacciones"])
+        if table == "pedido_facturacion":
+            return Resp(200, db["factura"])
         raise AssertionError(table)
 
     def post(url, headers=None, params=None, json=None, timeout=None):
+        if url.endswith("/pedido_facturacion"):
+            db["factura"] = [json]
+            return Resp(201, None)
         assert url.endswith("rpc/reservar_boleta")
         if db["order"]["payment_status"] != "paid":
             return Resp(400, {"message": "no esta pagado"})

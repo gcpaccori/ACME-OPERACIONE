@@ -13,8 +13,8 @@ from config import settings
 from routes_admin_pricing import _verificar_admin
 from services_boletas import (
     BoletaError, archivo_de_pedido, boleta_de_prueba, boletas_configuradas, emite_en_otro_servidor, emitir_boleta,
-    emitir_boleta_si_corresponde, emitir_pendientes, listar_boletas, pedir_al_servidor_de_boletas, reenviar_correo,
-    ya_tiene_boleta,
+    emitir_boleta_si_corresponde, emitir_pendientes, listar_boletas, pedir_al_servidor_de_boletas, pedir_factura,
+    reenviar_correo, ya_tiene_boleta,
 )
 from services_boletas_config import CAMPOS, ConfigError, cargar_config, estado_secretos, guardar_config
 
@@ -109,6 +109,26 @@ def admin_emitir_pendientes(authorization: Optional[str] = Header(default=None))
         except BoletaError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
     return emitir_pendientes()
+
+
+class PedirFactura(BaseModel):
+    pedido: str = Field(..., max_length=64)
+    ruc: str = Field(..., max_length=20)
+    razon_social: str = Field(..., max_length=200)
+    direccion: Optional[str] = Field(default=None, max_length=200)
+
+
+@router.post("/api/admin/boletas/factura")
+def admin_pedir_factura(body: PedirFactura, authorization: Optional[str] = Header(default=None)):
+    """Factura para un pedido sin comprobante. Si ya se entrego sale ahora; si no, al entregarlo."""
+    _verificar_admin(authorization)
+    try:
+        r = pedir_factura(body.pedido, body.ruc, body.razon_social, body.direccion)
+    except BoletaError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not r["lista"]:
+        return {"order_id": r["order_id"], "status": "programada"}
+    return {"order_id": r["order_id"], **admin_emitir_boleta(r["order_id"], authorization)}
 
 
 @router.post("/api/admin/boletas/{order_id}/emitir")

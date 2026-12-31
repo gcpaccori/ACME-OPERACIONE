@@ -1,6 +1,7 @@
 """Emision directa a SUNAT (SEE - Del Contribuyente), sin OSE ni PSE.
 
-1. armar_boleta_xml(): la boleta en UBL 2.1 (InvoiceTypeCode 03).
+1. armar_boleta_xml(): la boleta (InvoiceTypeCode 03) o factura (01) en UBL 2.1.
+   El tipo sale de la serie: B... es boleta, F... es factura.
 2. firmar_xml(): firma XMLDSig con el certificado digital de ACME (.pfx).
 3. enviar_a_sunat(): zip + SOAP sendBill al servicio de SUNAT; SUNAT
    responde con la constancia (CDR): aceptada, aceptada con
@@ -47,6 +48,11 @@ class Emisor:
     departamento: str
     provincia: str
     distrito: str
+
+
+def tipo_de_serie(serie: str) -> str:
+    """Codigo SUNAT del comprobante: 01 factura, 03 boleta."""
+    return "01" if str(serie).upper().startswith("F") else "03"
 
 
 def _m(x: Any) -> str:
@@ -138,7 +144,7 @@ def armar_boleta_xml(emisor: Emisor, serie: str, numero: int, fecha: str, hora: 
     _el(root, CBC + "ID", f"{serie}-{numero}")
     _el(root, CBC + "IssueDate", fecha)
     _el(root, CBC + "IssueTime", hora)
-    _el(root, CBC + "InvoiceTypeCode", "03", listID="0101")
+    _el(root, CBC + "InvoiceTypeCode", tipo_de_serie(serie), listID="0101")
     _el(root, CBC + "Note", monto_en_letras(total), languageLocaleID="1000")
     _el(root, CBC + "DocumentCurrencyCode", "PEN")
 
@@ -166,7 +172,16 @@ def armar_boleta_xml(emisor: Emisor, serie: str, numero: int, fecha: str, hora: 
 
     cust = _el(_el(root, CAC + "AccountingCustomerParty"), CAC + "Party")
     _el(_el(cust, CAC + "PartyIdentification"), CBC + "ID", cliente["numero"], schemeID=cliente["tipo"])
-    _el(_el(cust, CAC + "PartyLegalEntity"), CBC + "RegistrationName", cliente["nombre"])
+    cust_legal = _el(cust, CAC + "PartyLegalEntity")
+    _el(cust_legal, CBC + "RegistrationName", cliente["nombre"])
+    if cliente.get("direccion"):
+        _el(_el(_el(cust_legal, CAC + "RegistrationAddress"), CAC + "AddressLine"), CBC + "Line", cliente["direccion"])
+
+    if tipo_de_serie(serie) == "01":
+        # Obligatorio en facturas. El pedido ya esta pagado: siempre contado.
+        pago = _el(root, CAC + "PaymentTerms")
+        _el(pago, CBC + "ID", "FormaPago")
+        _el(pago, CBC + "PaymentMeansID", "Contado")
 
     tt = _el(root, CAC + "TaxTotal")
     _el(tt, CBC + "TaxAmount", _m(igv), currencyID="PEN")
@@ -238,7 +253,7 @@ def firmar_xml(root: etree._Element, key_pem: bytes, cert_pem: bytes) -> tuple[b
 # ---------------------------------------------------------------------------
 
 def nombre_archivo(ruc: str, serie: str, numero: int) -> str:
-    return f"{ruc}-03-{serie}-{numero}"
+    return f"{ruc}-{tipo_de_serie(serie)}-{serie}-{numero}"
 
 
 def _zip(nombre: str, xml: bytes) -> bytes:
@@ -306,4 +321,4 @@ def clasificar(codigo: int) -> str:
 def texto_qr(emisor_ruc: str, serie: str, numero: int, igv: Any, total: Any, fecha: str,
              cliente_tipo: str, cliente_numero: str, digest: str) -> str:
     """Contenido del QR de la representacion impresa (formato SUNAT)."""
-    return "|".join([emisor_ruc, "03", serie, str(numero), _m(igv), _m(total), fecha, cliente_tipo, cliente_numero, digest]) + "|"
+    return "|".join([emisor_ruc, tipo_de_serie(serie), serie, str(numero), _m(igv), _m(total), fecha, cliente_tipo, cliente_numero, digest]) + "|"

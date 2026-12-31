@@ -349,6 +349,12 @@ class CourierOrderDeliveryAddress(BaseModel):
     lat: Optional[float] = None
     lng: Optional[float] = None
 
+class DatosFactura(BaseModel):
+    """Si llega, el pedido lleva factura en vez de boleta."""
+    ruc: str = Field(..., max_length=20)
+    razon_social: str = Field(..., max_length=200)
+    direccion: Optional[str] = Field(default=None, max_length=200)
+
 class CourierCreateOrderRequest(BaseModel):
     quote_id: str = Field(..., min_length=1)
     fulfillment_type: str = Field(default='delivery')
@@ -356,6 +362,7 @@ class CourierCreateOrderRequest(BaseModel):
     recipient_name: Optional[str] = None
     recipient_phone: Optional[str] = None
     address: Optional[CourierOrderDeliveryAddress] = None
+    factura: Optional[DatosFactura] = None
 
 class CourierCreateOrderResponse(BaseModel):
     order_id: str
@@ -397,6 +404,7 @@ class CourierErrandOrderRequest(BaseModel):
     pickup_reference: Optional[str] = Field(default=None, max_length=300)
     dropoff_address: Optional[str] = Field(default=None, max_length=300)
     dropoff_reference: Optional[str] = Field(default=None, max_length=300)
+    factura: Optional[DatosFactura] = None
 
 # ============ WEBHOOK CULQI ============
 class CulqiWebhookPayload(BaseModel):
