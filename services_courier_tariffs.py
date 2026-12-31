@@ -4,12 +4,15 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 
 CONFIG_PATH = Path(__file__).with_name("courier_tariff_config.json")
+# Peru no cambia de hora: UTC-5 todo el año.
+LIMA = timezone(timedelta(hours=-5))
 
 
 @dataclass
@@ -150,6 +153,22 @@ def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return 2 * 6371.0 * math.asin(math.sqrt(a))
 
 
+def _lima_hour() -> int:
+    return datetime.now(LIMA).hour
+
+
+def _with_morning_discount(fee: float, pricing: dict[str, Any]) -> float:
+    """Rebaja de la mañana: antes de `until_hour` los precios menores a `below`
+    bajan `amount`, sin pasar de `min`."""
+    promo = pricing.get("morning_discount") or {}
+    amount = _number(promo.get("amount"))
+    if amount <= 0 or _lima_hour() >= _number(promo.get("until_hour")):
+        return fee
+    if fee >= _number(promo.get("below"), math.inf):
+        return fee
+    return min(fee, max(fee - amount, _number(promo.get("min"))))
+
+
 def sector_fee_for_point(
     lat: float | None,
     lng: float | None,
@@ -174,7 +193,9 @@ def sector_fee_for_point(
     if best is None:
         return None
     return {
-        "fee": _number(best.get("fee"), _number(pricing.get("center_fee"), 7.0)),
+        "fee": _with_morning_discount(
+            _number(best.get("fee"), _number(pricing.get("center_fee"), 7.0)), pricing
+        ),
         "sector": str(best.get("sector") or "Centro"),
         "distance_km": round(best_km, 3),
     }
