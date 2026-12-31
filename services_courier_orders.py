@@ -298,8 +298,19 @@ class SupabaseOrderService:
         if delivery_data.get("factura"):
             try:
                 guardar_datos(order_id, delivery_data["factura"])
-            except FacturaError as exc:
-                raise SupabaseOrderError(str(exc)) from exc
+            except Exception as exc:
+                # El pedido quedaria a medias (sin productos ni entrega): se quita.
+                for tabla, fila in (("orders", order_id), ("order_groups", group_id)):
+                    if not fila:
+                        continue
+                    try:
+                        self._request("DELETE", tabla, bearer_token=bearer_token,
+                                      params={"id": f"eq.{fila}"}, prefer="return=minimal")
+                    except Exception as borrado:
+                        logger.error("factura: no se pudo quitar %s %s a medias: %s", tabla, fila, borrado)
+                raise SupabaseOrderError(
+                    str(exc) if isinstance(exc, FacturaError) else "No se pudieron guardar los datos de la factura. Intenta de nuevo."
+                ) from exc
 
         order_ids_by_branch: dict[str, str] = {branch_id: order_id}
         extra_branch_ids = [bid for bid in items_by_branch if bid != branch_id]

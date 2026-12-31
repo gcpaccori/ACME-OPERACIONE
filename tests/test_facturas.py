@@ -127,3 +127,26 @@ def test_crear_pedido_guarda_el_ruc_antes_de_gastar_la_cotizacion(monkeypatch):
     r = s.create_order_from_quote({"id": "q1", "branch_id": "s1", "total": 10}, {"factura": DATOS}, "u1")
     assert ("RUC", r["order_id"], RUC) in pasos
     assert pasos.index(("RUC", r["order_id"], RUC)) < pasos.index(("PATCH", "order_quotes"))
+
+
+def test_si_no_se_guarda_el_ruc_no_queda_un_pedido_a_medias(monkeypatch):
+    import services_courier_orders as so
+    monkeypatch.setattr(settings, "supabase_url", "https://x.supabase.co")
+    monkeypatch.setattr(settings, "supabase_service_role_key", "k")
+    pasos = []
+    s = so.SupabaseOrderService()
+
+    def request(method, table, **k):
+        pasos.append((method, table))
+        return [{"id": "s1", "merchant_id": "m1"}] if table == "merchant_branches" else [k.get("json")]
+
+    def falla(*_):
+        raise sf.FacturaError("sin tabla")
+
+    monkeypatch.setattr(s, "_request", request)
+    monkeypatch.setattr(so, "guardar_datos", falla)
+    items = [{"branch_id": "s1", "line_total": 5}, {"branch_id": "s2", "line_total": 5}]
+    with pytest.raises(so.SupabaseOrderError):
+        s.create_order_from_quote({"id": "q1", "branch_id": "s1", "total": 10, "items_snapshot": items}, {"factura": DATOS}, "u1")
+    assert pasos[-2:] == [("DELETE", "orders"), ("DELETE", "order_groups")]
+    assert ("PATCH", "order_quotes") not in pasos
